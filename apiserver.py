@@ -12,7 +12,7 @@ from .core.http import TikTokError
 
 _TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".api_token")
 _EVENTS = ("status", "message", "sent", "reaction", "delete", "group_event", "poll_vote", "pin", "typing", "read",
-           "streak", "streak_expiring", "log")
+           "streak", "streak_expiring", "call", "log")
 _MAX_UPLOAD = 100 * 2**20
 _CORS = {
     "Access-Control-Allow-Origin":  "*",

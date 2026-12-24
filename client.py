@@ -1086,6 +1086,8 @@ class LttkClient:
         if msg["own"]:
             self._confirm(msg["client_msg_id"], msg["msg_type"], msg["msg_id"])
             self._emit("sent", msg)
+            if msg["kind"] == "call":
+                self._spawn(self._dispatch_call(msg))
             return
         self._spawn(self._dispatch(msg))
 
@@ -1271,7 +1273,13 @@ class LttkClient:
             if config.AUTO_ACCEPT_REQUESTS and not msg["is_group"]:
                 await self._accept_sender(conv_id)
             self._emit("message", msg)
+        if msg["kind"] == "call":
+            self._spawn(self._dispatch_call(msg))
         await self._call_plugins("on_message", msg)
+
+    async def _dispatch_call(self, msg: dict):
+        self._emit("call", msg)
+        await self._call_plugins("on_call", msg)
 
     async def _dispatch_reaction(self, rxn: dict):
         _log.reaction(datetime.now().strftime("%H:%M:%S"), await self._display_name(rxn["sender_id"]),
