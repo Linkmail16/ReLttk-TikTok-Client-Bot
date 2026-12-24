@@ -397,7 +397,7 @@ parsed = bot._proto_to_dict(raw)
 | `group_invite` | `{"invite_id", "conv_id", "name", "member_count", "avatar", "inviter"}` |
 | `greeting_card_text`, `greeting_card_title`, `greeting_card_signature` | Greeting card |
 | `voice_duration` | Voice note length. TikTok doesn't give the audio to the web client |
-| `call_status`, `call_duration` | `ended`, `missed`, `cancelled` or `interrupted`, and seconds |
+| `call_status`, `call_duration` | `ended`, `missed` (someone called and nobody answered), `cancelled` (the bot's account hung up before the answer) or `interrupted`, and seconds. It arrives when the call is over, not while it rings |
 | `poll` | `{"id", "question", "options", "ends_at"}` |
 | `group_event` | What happened, in `group_event` messages |
 | `mentions`, `mentions_me`, `mentions_all` | Who is tagged |

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-24, missed calls
+
+### Fixed
+- A call to the bot that nobody answered had `call_status` = `cancelled`. Now it is `missed`, and `cancelled` is only for the calls its own account makes
+
 ## 2026-12-24, polls
 
 ### Added

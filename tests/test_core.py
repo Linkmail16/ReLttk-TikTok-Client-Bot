@@ -155,6 +155,16 @@ def test_poll_pet_and_greeting_cards():
     assert [m[f"greeting_card_{k}"] for k in ("title", "text", "signature")] == ["Ann", "enjoy", "Botty"]
 
 
+@pytest.mark.parametrize("sender,code,ms,expected", [
+    (200, 11, 0, ("missed", 0)), (200, 10, 0, ("missed", 0)), (200, 9, 0, ("missed", 0)), (200, 14, 3461, ("ended", 3)),
+    (100, 10, 0, ("cancelled", 0)), (100, 14, 4024, ("ended", 4)),
+])
+def test_calls(sender, code, ms, expected):
+    call = f_bytes(23, f_varint(2, code) + f_varint(3, ms))
+    m = parse(body(ctype=1823, sender=sender, tail=f_bytes(20, call)), "100")
+    assert (m["kind"], (m["call_status"], m["call_duration"])) == ("call", expected)
+
+
 def test_silent_group_changes():
     sync = messages.parse_group_sync(body(ctype=50001, ext={
         "s:sync_update_mbr_info_list": '[{"MemberId":200,"Privilege":1},{"MemberId":300,"Privilege":0}]',
