@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-24, photos
+
+### Added
+- `download_avatar`: the photo of a group, of the other person in a private chat, or of any user. Also in the API
+
+### Fixed
+- `avatar` was always empty in private chats
+
 ## 2026-12-24, calls
 
 ### Added

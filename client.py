@@ -382,6 +382,7 @@ class LttkClient:
             user = await self.get_user(fresh["peer_uid"]) or {}
             fresh["name"] = user.get("nick_name") or user.get("unique_id") or fresh["name"]
             fresh["username"] = user.get("unique_id", "")
+            fresh["avatar"] = api.avatar_of(user)
             fresh["blocked"] = bool((user.get("block_info") or {}).get("block"))
         fresh["streak"] = self.get_streak(conv_id)
         self._remember_convs([fresh])
@@ -973,6 +974,29 @@ class LttkClient:
                                    self._own_user_id, self._cookies)
             return data, f"{msg['server_id']}.{media.image_extension(data)}"
         return None
+
+    async def download_avatar(self, conv_id: str = "", *, user_id: str = "") -> tuple[bytes, str] | None:
+        if not conv_id and not user_id:
+            raise ValueError("conv_id or user_id is required")
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", str(user_id or conv_id))
+        if not user_id and im.conv_type_of(conv_id) == 1:
+            user_id = im.peer_of(conv_id, self._own_user_id)
+        urls = await self._user_avatars(str(user_id)) if user_id else [(await self.get_conversation(conv_id))["avatar"]]
+        urls = [u for u in urls if u.startswith("https://")]
+        if not urls:
+            return None
+        data = await self._get_any(urls)
+        return data, f"{name}.{media.image_extension(data)}"
+
+    async def _user_avatars(self, user_id: str) -> list[str]:
+        user = await self.get_user(user_id) or {}
+        urls = [api.avatar_of(user)]
+        if user.get("unique_id"):
+            try:
+                urls.insert(0, (await self.get_profile(user["unique_id"]))["user"].get("avatarLarger") or "")
+            except (http.TikTokError, OSError) as e:
+                _log.info("lttk", f"couldn't get the big photo of {user['unique_id']}, using the small one ({e})")
+        return urls
 
     async def download_item(self, item_id: str) -> tuple[bytes, str] | None:
         detail = await self._run(api.get_item_detail, item_id, self._cookies)

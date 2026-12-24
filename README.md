@@ -239,6 +239,7 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `GET /api/conversations` | `type`: `all`, `private`, `groups`, `requests` |
 | `GET /api/conversations/info` | `conv_id`. Groups include their members |
 | `GET /api/conversations/members` | `conv_id` |
+| `GET /api/conversations/avatar` | `conv_id`. The group's photo, or the other person's |
 | `POST /api/conversations/create` | `members` (user ids), `name` |
 | `POST /api/conversations/members` | `conv_id`, `add`, `remove` (lists of user ids) |
 | `POST /api/conversations/admin` | `conv_id`, `user_id`, `value` |
@@ -261,7 +262,7 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `POST /api/messages/delete` | `id`, `everyone` |
 | `GET /api/messages/pinned` | `conv_id` |
 | `POST /api/messages/pin` | `conv_id`, `id`, `value` (`false` to unpin) |
-| `GET /api/users/{user_id}` | |
+| `GET /api/users/{user_id}` · `/avatar` | |
 | `POST /api/users/{user_id}/block` | `value` (`false` to unblock) |
 | `GET /api/profiles/{username}` · `/api/items/{id}` · `/api/music/{id}` | |
 
@@ -373,6 +374,7 @@ recent = bot.get_messages(conv_id, limit=50)
 result = await bot.download(msg)                       # or bot.download_item("7123456789")
 if result:
     data, filename = result
+photo = await bot.download_avatar(conv_id)             # the group's or the other person's, or user_id="..."
 
 # debugging the protobuf
 raw = await bot.fetch_history_raw(conv_id, count=20)

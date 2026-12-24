@@ -955,6 +955,48 @@ def test_photo_posts_use_the_mirrors(online, monkeypatch):
     assert run(online.download(sticker))[1] == "a_b__c.awebp"
 
 
+def test_download_avatar(online, monkeypatch):
+    http, asked = mod("core.http"), []
+
+    def download(url, headers=None, cookies=None):
+        asked.append(url)
+        return 200, {}, b"GIF8"
+
+    async def user(uid):
+        return {"unique_id": "ann", "avatars": {"avatar_medium": {"url_list": ["https://small"]}}}
+
+    async def big(username):
+        return {"user": {"avatarLarger": "https://big"}}
+
+    async def captcha(username):
+        raise http.TikTokError("captcha")
+
+    async def group(conv_id):
+        return {"avatar": "https://group"}
+    monkeypatch.setattr(http, "download", download)
+    online.get_user, online.get_profile, online.get_conversation = user, big, group
+    assert run(online.download_avatar(PRIVATE)) == (b"GIF8", "0_1_100_200.gif")
+    online.get_profile = captcha
+    assert run(online.download_avatar(user_id="200"))[1] == "200.gif"
+    assert run(online.download_avatar(GROUP))[0] == b"GIF8"
+    assert asked == ["https://big", "https://small", "https://group"]
+    with pytest.raises(ValueError):
+        run(online.download_avatar())
+
+    async def none(uid):
+        return None
+    online.get_user = none
+    assert run(online.download_avatar(PRIVATE)) is None
+
+
+def test_private_chats_have_a_photo(monkeypatch):
+    chat = {"conv_id": PRIVATE, "peer_uid": "200", "name": "", "avatar": "", "is_request": False, "pinned": False, "last_time": 0}
+    monkeypatch.setattr(im, "fetch_inbox", lambda ck, inbox, *a: [dict(chat)] if inbox == 0 else [])
+    monkeypatch.setattr(api, "get_user_profiles", lambda *a: [
+        {"user_id_str": "200", "avatars": {"avatar_medium": None, "avatar_small": {"url_list": ["https://small"]}}}])
+    assert api.get_conversations({"sessionid": "s"}, own_user_id="100")[0]["avatar"] == "https://small"
+
+
 def test_group_that_cant_be_named(online, monkeypatch):
     async def request(cmd, conv, body, timeout=10):
         return pb.Message()
