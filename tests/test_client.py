@@ -1,0 +1,677 @@
+import asyncio
+import json
+import types
+
+import pytest
+from conftest import mod
+from helpers import GROUP, INDEX, PRIVATE, SERVER_ID, SHORT, body, f_str, f_varint, frame, im, pb, push
+
+client_mod, api = mod("client"), mod("core.api")
+
+
+class FakeSocket:
+    def __init__(self, bot, reply=None):
+        self.bot, self.reply, self.sent = bot, reply, []
+
+    async def send(self, raw):
+        req = pb.parse(pb.parse(raw).bytes(8))
+        self.sent.append(req)
+        if self.reply:
+            asyncio.get_running_loop().call_soon(self.bot._handle_frame, self.reply(req))
+
+
+def ack(req):
+    return frame(100, f_varint(1, SERVER_ID) + f_str(4, req.msg(8, 100).str(8)))
+
+
+def refuse(req):
+    return frame(100, f_str(4, req.msg(8, 100).str(8)) + f_varint(5, 7) + f_str(6, "not allowed"))
+
+
+@pytest.fixture
+def online(bot, monkeypatch):
+    bot.connected = True
+    bot.websocket = FakeSocket(bot, ack)
+    bot.events = []
+    bot.add_listener(lambda e, d: bot.events.append((e, d)))
+
+    async def user(uid):
+        return {"nick_name": "N", "unique_id": "n" + uid}
+    bot.get_user = user
+    bot._convs[GROUP] = {"conv_id": GROUP, "name": "Team", "short_id": SHORT, "inbox": 1, "last_index": 0, "badge": 0}
+    monkeypatch.setattr(api, "accept_stranger", lambda *a, **k: True)
+    monkeypatch.setattr(api, "get_conversations", lambda *a, **k: [])
+    monkeypatch.setattr(im, "fetch_streaks", lambda *a, **k: [])
+    return bot
+
+
+async def settle(bot):
+    while bot._tasks:
+        await asyncio.gather(*bot._tasks)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def load(name):
+    import importlib.util
+    path = mod().__path__[0] + f"/plugins/{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_message_reaches_plugins_and_cache(online):
+    seen = []
+
+    async def on_message(b, m):
+        seen.append(m["text"])
+    online._plugins = {"broken": types.SimpleNamespace(on_message=lambda b, m: 1 / 0), "p": types.SimpleNamespace(on_message=on_message)}
+
+    async def go():
+        online._handle_frame(push(body({"text": "hi"}), lz4=True))
+        online._handle_frame(b"garbage")
+        await settle(online)
+    run(go())
+    assert seen == ["hi"] and [e for e, _ in online.events] == ["message"]
+    for key in (SERVER_ID, INDEX, "cid-1"):
+        assert online.get_message(str(key))["text"] == "hi"
+    assert online._convs[PRIVATE]["short_id"] == SHORT and online._convs[PRIVATE]["badge"] == 5
+
+
+def test_send_waits_for_confirmation(online):
+    async def go():
+        online._handle_frame(push(body({"text": "hi"})))
+        await settle(online)
+        msg = online.get_message(str(SERVER_ID))
+        return await online.send_message(text="yo", msg=msg)
+    server_id, client_id = run(go())
+    assert server_id == SERVER_ID and online.get_message(client_id)["server_id"] == str(SERVER_ID)
+    req = online.websocket.sent[-1]
+    sent = req.msg(8, 100)
+    assert (sent.str(1), sent.int(2), sent.int(3), sent.int(6)) == (PRIVATE, 1, SHORT, 7)
+    assert sent.msg(11).int(1) == SERVER_ID
+
+
+def test_send_refused_ban_and_timeout(online):
+    async def go(reply, wait=5):
+        online.websocket.reply = reply
+        return await online.send_message(PRIVATE, "yo", wait=wait)
+    with pytest.raises(client_mod.SendError, match="not allowed"):
+        run(go(refuse))
+    with pytest.raises(client_mod.SendError, match="restricted"):
+        run(go(lambda r: frame(100, f_str(6, "sending_ban"))))
+    assert run(go(None, 0.05))[0] == 0
+    assert not online._pending
+    online.connected = False
+    with pytest.raises(client_mod.SendError, match="not connected"):
+        run(go(ack))
+
+
+def test_text_saying_sending_ban_is_just_text(online):
+    async def go():
+        online._handle_frame(push(body({"text": "sending_ban"})))
+        await settle(online)
+    run(go())
+    assert online.events[0][1]["text"] == "sending_ban"
+
+
+def test_own_echo_confirms_and_is_not_dispatched(online):
+    async def go():
+        online.websocket.reply = lambda r: push(body({"text": "yo"}, sender=100, ext={"s:client_message_id": r.msg(8, 100).str(8)}))
+        r = await online.send_message(PRIVATE, "yo")
+        await settle(online)
+        return r
+    assert run(go())[0] == SERVER_ID
+    assert [e for e, _ in online.events] == ["sent"]
+
+
+def test_group_reaction_recall_typing_read(online):
+    change = json.dumps({"UserId": 200, "ServerMessageId": 1, "Modifys": [{"Key": "e:👍", "Op": 0}]})
+
+    async def go():
+        online._handle_frame(push(body(conv=GROUP, ctype=70002, ext={"s:property_modify": change})))
+        online._handle_frame(push(body(conv=GROUP, ctype=50021, ext={"s:recall_uid": "200"})))
+        online._handle_frame(frame(510, f_varint(1, 200) + f_str(2, PRIVATE) + f_varint(5, 3)))
+        online._handle_frame(frame(501, f_str(1, PRIVATE) + f_varint(3, 9) + f_varint(5, 200)))
+        online._handle_frame(frame(501, f_str(1, PRIVATE) + f_varint(3, 9) + f_varint(5, 100)))
+        await settle(online)
+    run(go())
+    assert sorted(e for e, _ in online.events) == ["delete", "reaction", "read", "typing"]
+
+
+def test_typing_throttle_and_mark_read(online):
+    async def go():
+        online._handle_frame(push(body({"text": "hi"}), badge=8))
+        await settle(online)
+        online.websocket.reply = None
+        await online.send_typing(PRIVATE)
+        await online.send_typing(PRIVATE)
+        await online.mark_read(PRIVATE)
+    run(go())
+    typing, read = online.websocket.sent
+    assert typing.int(1) == 411 and typing.msg(8, 411).int(4) == 3
+    assert read.int(1) == 2002
+    r = read.msg(8, 604)
+    assert (r.int(2), r.int(3), r.int(4), r.int(11)) == (SHORT, 1, INDEX, 8)
+
+
+def test_cache_limit_and_old_database(tmp_path, monkeypatch):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE messages (msg_id TEXT PRIMARY KEY, conv_id TEXT, sender_id TEXT, awe_type INTEGER, ts INTEGER, data TEXT)")
+    db.execute("INSERT INTO messages VALUES ('5', 'c', 's', 0, 1, '{\"text\": \"old\"}')")
+    db.commit()
+    db.close()
+    monkeypatch.setattr(client_mod, "_DB_PATH", path)
+    monkeypatch.setattr(client_mod, "_CACHE_LIMIT", 3)
+    b = client_mod.LttkClient()
+    assert b.get_message("5")["text"] == "old"
+    for i in range(1, 6):
+        b._store_msg(mod("core.messages").parse_message(body({"text": str(i)}, server_id=1000 + i)))
+    assert b._msg_db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 3
+    assert b.get_message("1005")["text"] == "5" and b.get_message("1001") is None
+    b._msg_db.close()
+
+
+def deliver(bot, message):
+    plugin = load("download")
+    plugin._save = lambda data, name: bot.events.append(("saved", name))
+    bot._plugins = {"download": plugin}
+    calls = []
+
+    async def item(item_id):
+        calls.append(item_id)
+        if item_id == "bad":
+            raise OSError("getaddrinfo failed C:\\secret")
+        return b"data", f"{item_id}.mp4"
+    bot.download_item = item
+
+    async def go():
+        bot._handle_frame(push(message))
+        await settle(bot)
+    run(go())
+    texts = [json.loads(r.msg(8, 100).str(4))["text"] for r in bot.websocket.sent if r.int(1) == 100]
+    reactions = [r.msg(8, 705, 1, 6).int(1) for r in bot.websocket.sent if r.int(1) == 705]
+    return calls, texts, reactions
+
+
+@pytest.mark.parametrize("conv", [PRIVATE, GROUP])
+def test_shared_video_is_ignored(online, conv):
+    assert deliver(online, body({"aweType": 800, "itemId": "9"}, ctype=8, conv=conv)) == ([], [], [])
+
+
+def dl(item_id):
+    q = {"awe_type": 800, "content": json.dumps({"aweType": 800, "itemId": item_id}), "server_id": "1"}
+    ref = pb.parse(im.text_body(PRIVATE, 1, "/dl", "c", q)).bytes(11)
+    return body({"aweType": 703, "text": "/dl"}, tail=pb.f_bytes(18, ref))
+
+
+def test_dl_command_downloads(online):
+    calls, texts, reactions = deliver(online, dl("9"))
+    assert calls == ["9"] and texts == ["saved: 9.mp4"] and reactions == [0, 1]
+    assert ("saved", "9.mp4") in online.events
+
+
+def test_video_message_is_looked_up_in_the_history(online, monkeypatch):
+    play = pb.f_bytes(24, pb.f_bytes(20, f_str(1, "play") + f_str(2, "https://webapp-sg.tiktok.com/v")))
+    monkeypatch.setattr(im, "fetch_message", lambda conv, short, server_id, index, *a: body(ctype=1803, tail=play)
+                        if (conv, short, server_id, index) == (PRIVATE, SHORT, SERVER_ID, INDEX) else b"")
+    got = []
+
+    async def get_file(url, cookies=None):
+        got.append(url)
+        return b"mp4"
+    online._get_file = get_file
+    receive(online, push(body(ctype=1803)))
+    assert run(online.download(online.get_message(str(SERVER_ID)))) == (b"mp4", f"{SERVER_ID}.mp4")
+    assert got == ["https://webapp-sg.tiktok.com/v"]
+
+
+def test_dl_failure_hides_details_and_clears_reaction(online):
+    calls, texts, reactions = deliver(online, dl("bad"))
+    assert texts == ["couldn't download it, try again later"] and reactions == [0, 1]
+
+
+def test_ping_unsends_the_real_message(online, monkeypatch):
+    removed = []
+    monkeypatch.setattr(im, "recall_message", lambda conv, short, sid, *a: removed.append((conv, short, sid)))
+    ping = load("ping")
+
+    async def no_sleep(_):
+        pass
+    ping.asyncio = types.SimpleNamespace(sleep=no_sleep)
+    online._plugins = {"ping": ping}
+
+    async def go():
+        online._handle_frame(push(body({"text": "/ping"}, server_id=1)))
+        await settle(online)
+    run(go())
+    assert removed == [(PRIVATE, SHORT, SERVER_ID)]
+
+
+def receive(bot, *frames):
+    async def go():
+        for f in frames:
+            bot._handle_frame(f)
+        await settle(bot)
+    run(go())
+
+
+@pytest.fixture
+def actions(monkeypatch):
+    done = []
+    monkeypatch.setattr(im, "recall_message", lambda conv, short, sid, ck, inbox: done.append(("recall", conv, short, sid, inbox)))
+    monkeypatch.setattr(im, "delete_message", lambda conv, short, sid, ck, inbox: done.append(("delete", conv, short, sid, inbox)))
+    return done
+
+
+def test_unsend_own_message(online, actions):
+    receive(online, push(body({"text": "oops"}, sender=100)))
+    run(online.delete_message_everyone(msg=online.get_message(str(SERVER_ID))))
+    assert actions == [("recall", PRIVATE, SHORT, SERVER_ID, 0)]
+    m = online.get_message(str(SERVER_ID))
+    assert (m["kind"], m["text"], m["content"]) == ("recalled", "", "")
+    assert online._convs[PRIVATE]["last_message"]["kind"] == "recalled"
+
+
+def test_cannot_unsend_what_others_wrote(online, actions):
+    receive(online, push(body({"text": "theirs"})))
+    with pytest.raises(ValueError, match="own messages"):
+        run(online.delete_message_everyone(msg=online.get_message(str(SERVER_ID))))
+    with pytest.raises(ValueError, match="own messages"):
+        run(online.delete_message_everyone(PRIVATE, SERVER_ID))
+    assert actions == []
+
+
+def test_delete_for_me_drops_it_from_the_cache(online, actions):
+    receive(online, push(body({"text": "theirs"}, conv=GROUP, sender=300)))
+    run(online.delete_message(msg=online.get_message(str(SERVER_ID))))
+    assert actions == [("delete", GROUP, SHORT, SERVER_ID, 1)] and online.get_message(str(SERVER_ID)) is None
+
+
+def test_failed_unsend_keeps_the_message(online, monkeypatch):
+    def refused(*a):
+        raise im.ImError("too late")
+    monkeypatch.setattr(im, "recall_message", refused)
+    receive(online, push(body({"text": "old"}, sender=100)))
+    with pytest.raises(im.ImError):
+        run(online.delete_message_everyone(msg=online.get_message(str(SERVER_ID))))
+    assert online.get_message(str(SERVER_ID))["text"] == "old"
+
+
+def test_actions_never_guess_the_chat(online, actions):
+    for call in (online.delete_message(PRIVATE, 5), online.delete_message_everyone(PRIVATE, 5),
+                 online.set_pinned(PRIVATE), online.set_muted(PRIVATE), online.mark_read(PRIVATE)):
+        with pytest.raises(ValueError, match="unknown chat"):
+            run(call)
+    assert actions == [] and online.websocket.sent == []
+
+
+@pytest.mark.parametrize("author,events", [(200, ["message", "delete"]), (100, ["sent"])])
+def test_unsent_by_someone_or_from_the_phone(online, author, events):
+    recall = body(ctype=50021, server_id=9, ext={"s:recall_uid": str(author), "s:server_message_id": str(SERVER_ID)})
+    receive(online, push(body({"text": "secret"}, sender=author)), push(recall))
+    assert sorted(e for e, _ in online.events) == sorted(events)
+    assert online.get_message(str(SERVER_ID))["kind"] == "recalled"
+    if author == 200:
+        assert dict(online.events)["delete"]["message"]["text"] == "secret"
+
+
+def test_requests_are_left_untouched(online):
+    receive(online, push(body({"text": "hi"})))
+    online._convs[PRIVATE]["is_request"] = True
+    msg = online.get_message(str(SERVER_ID))
+    for call in (online.send_reaction(msg=msg), online.send_typing(PRIVATE), online.mark_read(PRIVATE)):
+        with pytest.raises(ValueError, match="request"):
+            run(call)
+    assert online.websocket.sent == [] and run(online.accept_request(PRIVATE))
+    run(online.send_typing(PRIVATE))
+    assert len(online.websocket.sent) == 1
+
+
+def test_seen(online, monkeypatch):
+    monkeypatch.setattr(im, "read_index", lambda *a: INDEX - 1)
+    receive(online, push(body({"text": "hey"}, sender=100)))
+    msg = online.get_message(str(SERVER_ID))
+    assert run(online.is_seen(msg)) is False
+    receive(online, frame(501, f_str(1, PRIVATE) + f_varint(3, INDEX) + f_varint(5, 200)))
+    assert run(online.is_seen(msg)) is True
+
+
+def streak(days, lit_until, deadline, time=0, conv=PRIVATE):
+    value = f_varint(3, days) + f_varint(11, int(lit_until)) + f_varint(12, int(deadline)) + f_str(101, conv)
+    return pb.f_bytes(20, pb.f_bytes(200, f_varint(1, 3) + pb.f_bytes(2, value)))
+
+
+def test_live_streak_and_expiry_alerts(online):
+    import time
+    now, got = time.time(), []
+
+    async def on_streak(b, s):
+        got.append((s["days"], s["status"]))
+
+    async def on_streak_expiring(b, s):
+        got.append(("expiring", s["days"]))
+    online._plugins = {"p": types.SimpleNamespace(on_streak=on_streak, on_streak_expiring=on_streak_expiring)}
+
+    async def go():
+        online._handle_frame(push(body(ctype=100001, tail=streak(12, now - 60, now + 7200))))
+        await settle(online)
+        for _ in range(2):
+            loop = asyncio.create_task(online._streak_loop())
+            await asyncio.sleep(0.1)
+            loop.cancel()
+        await settle(online)
+        return await online.get_streaks()
+    s, = run(go())
+    assert got == [(12, "at_risk"), ("expiring", 12)]
+    assert s["conv_id"] == PRIVATE and 7100 < s["seconds_left"] <= 7200
+    assert [e for e, _ in online.events] == ["streak", "streak_expiring"]
+
+
+@pytest.mark.parametrize("days,lit,deadline,expected", [
+    (12, 3600, 90000, "today is done"), (12, -60, 7260, "nobody has kept it today"), (0, 0, 0, "no streak"),
+])
+def test_streak_command(online, days, lit, deadline, expected):
+    import time
+    now = time.time()
+    online._plugins = {"streak": load("streak")}
+    receive(online, push(body(ctype=100001, tail=streak(days, now + lit, now + deadline))),
+            push(body({"text": "/streak"})))
+    assert expected in json.loads(online.websocket.sent[-1].msg(8, 100).str(4))["text"]
+
+
+def group_notice(code, subject=200, target=None, **extra):
+    obj = {"aweType": code, "subject_users": [{"uid": str(subject), "nickname": "Ann"}], **extra}
+    if target:
+        obj["object_users"] = [{"uid": str(target), "nickname": "Bob"}]
+    return push(body(obj, conv=GROUP, sender=subject, ctype=1031))
+
+
+@pytest.mark.parametrize("subject", [200, 100])
+def test_group_event_hook(online, subject):
+    got, texts = [], []
+
+    async def on_group_event(b, e):
+        got.append((e["type"], e["conv_id"], e["about_me"]))
+
+    async def on_message(b, m):
+        texts.append(m["text"])
+    online._plugins = {"p": types.SimpleNamespace(on_group_event=on_group_event, on_message=on_message)}
+    receive(online, group_notice(103105, subject, 300))
+    assert got == [("added", GROUP, False)]
+    assert texts == (["Ann added Bob to the group"] if subject == 200 else [])
+
+
+def test_group_details_follow_the_events(online, monkeypatch):
+    loop_calls = []
+    monkeypatch.setattr(online, "_refresh_later", loop_calls.append)
+    receive(online, group_notice(103106, group_name="New name"))
+    assert run(online.get_group_name(GROUP)) == "New name" and loop_calls == [GROUP]
+    receive(online, group_notice(103102, target=100))
+    assert loop_calls == [GROUP]
+
+
+def test_added_in_an_unknown_language(online, monkeypatch):
+    monkeypatch.setattr(online, "_refresh_later", lambda conv_id: None)
+    online._convs[GROUP]["members"] = [{"uid": "100", "role": "member"}, {"uid": "200", "role": "owner"}]
+    link = "aweme://user/profile/%d?x"
+    notice = {"tips": "{{1}} が {{2}} を追加しました", "template": [
+        {"key": "1", "name": "Ann", "link": link % 200}, {"key": "2", "name": "Bob", "link": link % 300}]}
+    receive(online, push(body(notice, conv=GROUP, ctype=1)))
+    assert dict(online.events)["group_event"]["type"] == "added"
+
+
+def test_settings_changed_elsewhere(online, monkeypatch):
+    refreshed = []
+    monkeypatch.setattr(online, "_refresh_later", refreshed.append)
+    receive(online, push(body({"text": "hi"}), badge=9))
+    assert online._convs[PRIVATE]["unread"] == 1
+    command = {"conversation_id": PRIVATE, "command_type": 1, "read_badge_count_v2": 9}
+    receive(online, push(body(command, sender=100, ctype=50001)))
+    assert online._convs[PRIVATE]["unread"] == 0 and refreshed == []
+    receive(online, push(body({**command, "command_type": 4}, sender=100, ctype=50001)))
+    assert refreshed == [PRIVATE] and [e for e, _ in online.events] == ["message"]
+
+
+def test_silent_changes_become_group_events(online, monkeypatch):
+    monkeypatch.setattr(online, "_refresh_later", lambda conv_id: None)
+    online._convs[GROUP]["members"] = [{"uid": "100", "role": "admin"}, {"uid": "200", "role": "owner"}]
+
+    def sync(command, **ext):
+        return push(body({"command_type": command, "conversation_id": GROUP}, conv=GROUP, ctype=50001,
+                         ext={k.replace("_", ":", 1): v for k, v in ext.items()}))
+    receive(online, sync(7, s_sync_update_mbr_info_list='[{"MemberId":100,"Privilege":0}]'),
+            sync(6, s_sync_update_core_ext='{"a:audit_switch":"0"}'),
+            sync(7, s_sync_update_mbr_info_list='[{"MemberId":100,"Privilege":1},{"MemberId":200,"Privilege":0}]'))
+    events = [d for e, d in online.events if e == "group_event"]
+    assert [(e["type"], e["about_me"]) for e in events] == [("demoted", True), ("settings", False)]
+    assert events[0]["text"] == "N no longer an admin" and events[1]["changes"] == {"join_approval": False}
+    assert {m["uid"]: m["role"] for m in online._convs[GROUP]["members"]} == {"100": "owner", "200": "member"}
+
+
+def test_bot_out_of_the_group_and_join_requests(online, monkeypatch):
+    refreshed = []
+    monkeypatch.setattr(online, "_refresh_later", refreshed.append)
+    receive(online, push(body({"command_type": 7, "conversation_id": GROUP, "removed_participant": [100]}, conv=GROUP, ctype=50001)),
+            push(body({"apply_id": 7, "apply_status": 1, "user_id": 300}, conv=GROUP, ctype=90001)),
+            *[push(body({"poll_id": 5}, conv=GROUP, ctype=50023))] * 2)
+    events = [(e, d.get("type"), d.get("text"), d.get("about_me")) for e, d in online.events]
+    assert events == [("poll_vote", None, None, None), ("group_event", "removed", "N is no longer in the group", True),
+                      ("group_event", "join_request", "N asked to join the group", False)] and refreshed == []
+
+
+@pytest.mark.parametrize("conv", [PRIVATE, GROUP])
+def test_pinned_message(online, conv):
+    receive(online, push(body({"text": "keep this"}, conv=conv)))
+    notice = {"tips": "{{s_nickname}} ha anclado un mensaje.", "target_message_id": SERVER_ID, "template": [{
+        "key": "s_nickname", "name": "Ann", "link": "aweme://user/profile/200?x",
+        "extra": {"starling_key": "dm_pin_inline_nickPinnedMessage"}}]}
+    receive(online, *[push(body(notice, conv=conv, sender=1, ctype=1, ext=ext))
+                      for ext in ({"s:invisible": "200,100"}, {"s:visible": "100"})])
+    (name, event), = [e for e in online.events if e[0] != "message"]
+    assert (name, event["sender_id"], event["server_id"], event["message"]["text"]) == ("pin", "200", str(SERVER_ID), "keep this")
+
+
+def answer(cmd, inner, status=0, reason="OK"):
+    def reply(req):
+        payload = f_varint(1, cmd) + f_varint(2, req.int(2)) + f_varint(3, status) + f_str(4, reason) + pb.f_bytes(6, pb.f_bytes(cmd, inner))
+        return f_varint(1, 1) + pb.f_bytes(8, payload)
+    return reply
+
+
+def test_edit_group(online):
+    online.websocket.reply = answer(902, f_varint(2, 0))
+    run(online.edit_group(GROUP, name="New", description=""))
+    sent = online.websocket.sent[-1].msg(8, 902)
+    assert (sent.str(1), sent.int(2), sent.int(3), sent.str(4), sent.int(8), sent.str(5), sent.int(9)) == (GROUP, SHORT, 2, "New", 1, "", 1)
+    assert not online._requests
+    with pytest.raises(ValueError):
+        run(online.edit_group(GROUP))
+    with pytest.raises(ValueError, match="not a group"):
+        run(online.edit_group(PRIVATE, name="x"))
+
+
+def test_edit_group_refused(online):
+    online.websocket.reply = answer(902, f_varint(4, 2) + f_str(5, json.dumps({"status_msg": "not an admin"})))
+    with pytest.raises(im.ImError, match="not an admin"):
+        run(online.edit_group(GROUP, name="New"))
+    for status, reason, shown in ((200001, "200001", "200001"), (11, "USER_FORBIDDEN : permission deny", "permission deny")):
+        online.websocket.reply = answer(902, b"", status, reason)
+        with pytest.raises(im.ImError, match=shown):
+            run(online.edit_group(GROUP, name="New"))
+
+
+def test_join_requests(online):
+    waiting = pb.f_bytes(1, f_varint(1, 300) + f_varint(4, 1) + f_varint(5, 7) + f_varint(10, 200))
+    done = pb.f_bytes(1, f_varint(1, 400) + f_varint(4, 2) + f_varint(5, 8))
+    online.websocket.reply = answer(2027, waiting + done)
+    r, = run(online.get_join_requests(GROUP))
+    assert (r["uid"], r["request_id"], r["invited_by"]) == ("300", "7", "200")
+
+
+def test_members_roles_and_leaving(online):
+    ws = online.websocket
+    ws.reply = answer(650, f_varint(1, 300) + f_varint(2, 400) + f_varint(3, 0))
+    assert run(online.add_members(GROUP, ["300", "400"])) == ["400"]
+    assert ws.sent[-1].msg(8, 650).ints(4) == [300, 400]
+    ws.reply = answer(651, f_varint(2, 0))
+    assert run(online.remove_members(GROUP, [300])) == [] and ws.sent[-1].msg(8, 651).ints(4) == [300]
+    ws.reply = answer(655, f_varint(2, 0))
+    for admin, role in ((True, 2), (False, 0)):
+        run(online.set_admin(GROUP, "300", admin))
+        sent = ws.sent[-1].msg(8, 655)
+        assert (sent.int(4), sent.int(5, 9)) == (300, role)
+    ws.reply = answer(655, f_varint(2, 0))
+    run(online.transfer_group(GROUP, "300"))
+    assert ws.sent[-1].msg(8, 655).int(5) == 1
+    run(online.set_group_nickname(GROUP, "Botty"))
+    sent = ws.sent[-1].msg(8, 655)
+    assert (sent.int(4), sent.str(6), sent.int(7), sent.int(5, 9)) == (100, "Botty", 1, 9)
+    ws.reply = answer(652, b"")
+    run(online.leave_group(GROUP))
+    assert ws.sent[-1].msg(8, 652).str(1) == GROUP
+    ws.reply = answer(2025, f_varint(2, 0))
+    run(online.answer_join_request("77", approve=False))
+    assert [ws.sent[-1].msg(8, 2025).int(n) for n in (1, 2)] == [77, 3]
+    with pytest.raises(ValueError):
+        run(online.add_members(GROUP, []))
+
+
+def test_open_and_delete_private_chats(online):
+    other = "0:1:100:300"
+    online.websocket.reply = answer(609, pb.f_bytes(1, f_str(1, other) + f_varint(2, 77) + f_varint(3, 1)))
+    assert run(online.get_chat_with("300")) == other and online._convs[other]["short_id"] == 77
+    created = online.websocket.sent[-1].msg(8, 609)
+    assert created.int(1) == 1 and created.ints(2) == [100, 300]
+    assert run(online.get_chat_with(300)) == other and len(online.websocket.sent) == 1
+
+    receive(online, push(body({"text": "bye"})))
+    online.websocket.reply = answer(603, b"")
+    run(online.delete_conversation(PRIVATE))
+    sent = online.websocket.sent[-1].msg(8, 603)
+    assert (sent.str(1), sent.int(4)) == (PRIVATE, INDEX) and online.get_messages(PRIVATE) == [] and PRIVATE not in online._convs
+
+
+def test_create_group(online):
+    new = "7000000000000000009"
+    replies = {609: answer(609, pb.f_bytes(1, f_str(1, new) + f_varint(2, int(new)) + f_varint(3, 2))), 902: answer(902, f_varint(2, 0))}
+    online.websocket.reply = lambda req: replies[req.int(1)](req)
+    assert run(online.create_group(["200", "100"], "Team")) == new
+    created, renamed = online.websocket.sent
+    assert created.msg(8, 609).ints(2) == [100, 200] and renamed.msg(8, 902).str(4) == "Team"
+    with pytest.raises(ValueError):
+        run(online.create_group([]))
+
+
+def test_group_info_and_members(online, monkeypatch):
+    fresh = {"conv_id": GROUP, "name": "Team", "short_id": SHORT, "inbox": 1, "peer_uid": "", "badge": 3, "last_index": 0,
+             "last_time": 0, "last_message": None, "is_request": False,
+             "members": [{"uid": "300", "role": "member"}, {"uid": "100", "role": "admin"}, {"uid": "200", "role": "owner"}]}
+    monkeypatch.setattr(im, "fetch_conversation", lambda *a: dict(fresh))
+    monkeypatch.setattr(api, "get_user_profiles", lambda uids, ck: [{"user_id_str": u, "unique_id": "n" + u, "nick_name": "N"} for u in uids])
+    g = run(online.get_group(GROUP))
+    assert [(m["username"], m["role"], m["me"]) for m in g["members"]] == \
+        [("n200", "owner", False), ("n100", "admin", True), ("n300", "member", False)]
+    assert online._convs[GROUP]["name"] == "Team"
+    with pytest.raises(ValueError, match="not a group"):
+        run(online.get_group(PRIVATE))
+    monkeypatch.setattr(im, "fetch_conversation", lambda *a: None)
+    with pytest.raises(im.http.TikTokError, match="not available"):
+        run(online.get_group(GROUP))
+
+
+def test_who_is_typing_in_a_group(online):
+    def typing(uid, state=3):
+        return frame(510, f_varint(1, uid) + f_str(2, GROUP) + f_varint(4, 2) + f_varint(5, state))
+
+    async def go():
+        for f in (typing(200), typing(200), typing(300)):
+            online._handle_frame(f)
+        both = online.who_is_typing(GROUP)
+        online._handle_frame(typing(300, 4))
+        online._handle_frame(push(body({"text": "done"}, conv=GROUP)))
+        await settle(online)
+        return both
+    assert run(go()) == ["200", "300"] and online.who_is_typing(GROUP) == []
+    changes = [(d["sender_id"], d["typing"]) for e, d in online.events if e == "typing"]
+    assert changes == [("200", True), ("300", True), ("300", False), ("200", False)]
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0\0\0\rIHDR" + (640).to_bytes(4, "big") + (480).to_bytes(4, "big")
+
+
+def test_send_photo(online, monkeypatch, tmp_path):
+    upload, stored, calls = mod("core.upload"), {}, []
+
+    def request(method, url, headers=None, data=None, cookies=None, timeout=15):
+        assert not cookies
+        calls.append(url)
+        if "ApplyImageUpload" in url:
+            assert "Credential=AK/" in headers["Authorization"] and headers["x-amz-security-token"] == "ST"
+            result = {"UploadAddress": {"StoreInfos": [{"StoreUri": "space/file", "Auth": "auth"}],
+                                        "UploadHosts": ["up.tiktok.com"], "SessionKey": "sk"}}
+        elif "/upload/v1/space/file" in url:
+            stored["file"] = data
+            return 200, {}, b'{"code": 2000}'
+        else:
+            assert json.loads(data) == {"SessionKey": "sk"}
+            result = {"Results": []}
+        return 200, {}, json.dumps({"Result": result}).encode()
+    monkeypatch.setattr(upload.http, "request", request)
+    config = f_varint(1, 1) + f_str(2, "space") + f_str(3, "imagex.tiktok.com") + f_str(6, "AK") + f_str(7, "ST") + f_str(8, "SK")
+    monkeypatch.setattr(im, "im_post", lambda *a, **k: pb.parse(pb.f_bytes(1, config)))
+    path = tmp_path / "a.png"
+    path.write_bytes(PNG)
+    assert run(online.send_photo(PRIVATE, str(path)))[0] == SERVER_ID and len(calls) == 3
+    sent = online.websocket.sent[-1].msg(8, 100)
+    media, card = sent.msg(17), sent.msg(13, 4)
+    assert (sent.int(6), sent.str(4), media.str(2), media.msg(10).int(1), card.msg(1, 5).int(2)) == (1802, "", "space/file", 640, 480)
+    assert mod("core.media").decrypt(media.str(3), stored["file"]) == PNG == PNG
+
+
+def test_send_video_file(online, monkeypatch):
+    upload, meta = mod("core.upload"), {"FileType": "video", "Width": 480, "Height": 640, "Duration": 4.024, "Codec": "h264"}
+
+    def request(method, url, headers=None, data=None, cookies=None, timeout=15):
+        if "ApplyUploadInner" in url:
+            assert "/vod/aws4_request" in headers["Authorization"] and f"FileSize={len(b'movie')}" in url
+            node = {"UploadHost": "up.tiktok.com", "SessionKey": "sk", "StoreInfos": [{"StoreUri": "s/f", "Auth": "a"}]}
+            result = {"InnerUploadAddress": {"UploadNodes": [node]}}
+        elif "/upload/v1/" in url:
+            return 200, {}, b'{"code":2000}'
+        else:
+            assert json.loads(data)["Functions"][0]["name"] == "Snapshot"
+            result = {"Results": [{"Vid": "v1", "PosterUri": "cover", "VideoMeta": meta}]}
+        return 200, {}, json.dumps({"Result": result}).encode()
+    monkeypatch.setattr(upload.http, "request", request)
+    config = f_varint(1, 2) + f_str(2, "space") + f_str(3, "vod.tiktok.com") + f_str(6, "AK") + f_str(7, "ST") + f_str(8, "SK")
+    monkeypatch.setattr(im, "im_post", lambda *a, **k: pb.parse(pb.f_bytes(1, config)))
+    assert run(online.send_video_file(PRIVATE, b"movie"))[0] == SERVER_ID
+    sent = online.websocket.sent[-1].msg(8, 100)
+    assert (sent.int(6), sent.str(14), sent.msg(17).str(2), sent.msg(17, 10).int(3)) == (1803, "private_video", "v1", 4024)
+    assert sent.msg(13, 5, 1, 3).str(1) == "cover"
+    meta["FileType"] = "audio"
+    with pytest.raises(ValueError, match="as a video"):
+        run(online.send_video_file(PRIVATE, b"movie"))
+
+
+def test_send_gif_and_music(online, monkeypatch):
+    run(online.send_gif(PRIVATE, "https://media.tenor.com/a/b.webp"))
+    sent = online.websocket.sent[-1].msg(8, 100)
+    content = json.loads(sent.str(4))
+    assert (sent.int(6), content["aweType"], content["image_type"], content["url"]["url_list"]) == \
+        (5, 502, "webp", ["https://media.tenor.com/a/b.webp"])
+    with pytest.raises(ValueError):
+        run(online.send_gif(PRIVATE, "file:///c:/x.gif"))
+    monkeypatch.setattr(api, "get_music_detail", lambda *a: {"musicInfo": {"music": {"id": "5", "title": "T"}}})
+    run(online.send_music(PRIVATE, "5"))
+    sent = online.websocket.sent[-1].msg(8, 100)
+    assert sent.int(6) == 22 and json.loads(sent.str(4))["music_id"] == "5"
+    monkeypatch.setattr(api, "get_music_detail", lambda *a: {})
+    with pytest.raises(client_mod.SendError):
+        run(online.send_music(PRIVATE, "6"))

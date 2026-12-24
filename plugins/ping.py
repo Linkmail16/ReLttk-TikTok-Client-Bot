@@ -10,6 +10,6 @@ def _pad(text):
 
 async def on_message(bot, msg):
     if msg["text"].strip().lower() == "/ping":
-        sent_type, _ = await bot.send_message(text=_pad("pong"), msg=msg)
+        server_id, _ = await bot.send_message(text=_pad("pong"), msg=msg)
         await asyncio.sleep(3)
-        await bot.delete_message(conv_id=msg["conv_id"], msg_type=sent_type)
+        await bot.delete_message_everyone(conv_id=msg["conv_id"], msg_type=server_id)

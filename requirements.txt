@@ -1,5 +1,6 @@
 websockets
 lz4
 qrcode
-stealth-requests
 pycryptodome
+curl_cffi
+aiohttp

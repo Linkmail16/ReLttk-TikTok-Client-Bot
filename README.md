@@ -9,7 +9,7 @@
 [![Stars](https://img.shields.io/github/stars/Linkmail16/ReLttk-TikTok-Client-Bot?style=flat&color=fe2c55)](https://github.com/Linkmail16/ReLttk-TikTok-Client-Bot/stargazers)
 [![Last commit](https://img.shields.io/github/last-commit/Linkmail16/ReLttk-TikTok-Client-Bot?color=555)](https://github.com/Linkmail16/ReLttk-TikTok-Client-Bot/commits)
 
-[Quick start](#quick-start) · [Your first plugin](#your-first-plugin) · [How it works](#how-it-works) · [API reference](#api-reference) · [Changelog](CHANGELOG.md)
+[Quick start](#quick-start) · [Your first plugin](#your-first-plugin) · [How it works](#how-it-works) · [API reference](#api-reference) · [Changelog](#changelog)
 
 </div>
 
@@ -30,12 +30,18 @@ async def on_message(bot, msg):
 |---|---|
 | **Pure API** | Talks to TikTok's internal endpoints directly. No Selenium, Playwright or Puppeteer. |
 | **Local request signing** | `X-Dynosaur` and `X-Gnarly` are computed in pure Python. No external signing service. |
-| **QR login** | Scan with the TikTok app and you're in. Handles 2FA / identity checks (email or phone code). Re-asks for the QR when the session expires. |
-| **Real-time DMs** | Private chats and groups over WebSocket: messages, reactions and deletions as they happen. |
-| **Every message type** | Text, videos, photos, music, stickers, voice notes, stories, live streams, profiles and more. |
+| **QR login** | Scan with the TikTok app and you're in. Handles 2FA / identity checks (SMS, email or password). Re-asks for the QR when the session expires. |
+| **Real-time DMs** | Private chats and groups over WebSocket: messages, reactions, deletions, typing and read receipts as they happen. |
+| **Every message type** | Text, videos, photos, music, stickers, voice notes, calls, stories, live streams, profiles and more. |
+| **Groups** | Members with their role, group details and events: who joined, left, was removed, became admin or renamed it. Create groups, add and remove people, choose admins, change the name and approve who joins. |
+| **Send media** | Photos and videos from your disk, GIFs, sounds, TikTok videos, profiles and LIVEs. |
+| **Mentions** | Know when the bot is tagged, and tag people or everyone. |
+| **Chat management** | Message requests, pin, mute, block, unsend, delete for me, mark as read and seen status. |
+| **Streaks** | Days, whether today is done and the time left to keep each one, with a warning before it is lost. |
 | **Plugins with hot reload** | Edit a plugin and it reloads instantly. Hooks for messages, reactions, deletions and startup. |
 | **History and cache** | Paginated conversation history plus a local SQLite cache of recent messages. |
-| **Downloads** | Save stickers, videos and voice notes from any message. |
+| **Downloads** | Save stickers, TikTok videos, photo posts and the photos and videos people send. |
+| **Local API** | Optional HTTP + WebSocket API to connect dashboards and other programs. |
 
 ## Quick start
 
@@ -64,7 +70,7 @@ Send `/ping` to the account from another one and it answers `pong`.
 
 <br>
 
-Import cookies from a JSON file (a browser-extension export or a plain `{"name": "value"}` object):
+Import cookies from a file (a browser-extension export, a plain `{"name": "value"}` object or a `name=value; name=value` line):
 
 ```bash
 python main.py cookies cookies.json
@@ -86,9 +92,10 @@ python main.py browser firefox
 
 | Command | What it does |
 |---|---|
-| `retry` | Reconnect |
-| `stop` | Stop the bot and keep the session |
-| `close` | Log out of TikTok, delete the session file and stop |
+| `add` | Log in with another account |
+| `list` | Show the accounts and their status |
+| `stop` | Stop the bot and keep the sessions |
+| `close [username]` | Log out of TikTok, delete the session file and stop that account |
 
 </details>
 
@@ -110,7 +117,41 @@ async def on_message(bot, msg):
 | `on_start(bot)` | The bot has connected |
 | `on_message(bot, msg)` | A new message arrives |
 | `on_reaction(bot, rxn)` | A reaction is added or removed |
-| `on_delete(bot, deleted)` | A message is deleted |
+| `on_delete(bot, deleted)` | Someone unsends a message. `deleted["message"]` is what it said, if it was cached |
+| `on_group_event(bot, event)` | Something happens in a group, see [below](#group-events) |
+| `on_pin(bot, event)` | Someone pins a message, in private chats too (`conv_id`, `sender_id`, `server_id` and `message`, the pinned one if it was cached) |
+| `on_poll_vote(bot, event)` | Someone votes in a group poll (`conv_id`, `sender_id`, `poll_id`, `server_id`). What they chose isn't sent |
+| `on_typing(bot, event)` | Someone starts or stops typing (`conv_id`, `sender_id`, `typing`, and `users` with everyone typing) |
+| `on_read(bot, event)` | Someone reads the chat (`conv_id`, `sender_id`, `index`) |
+| `on_streak(bot, streak)` | A streak grows, is about to end or is lost |
+| `on_streak_expiring(bot, streak)` | A streak nobody kept today has 3 h left, and again in the last hour |
+
+### Mentions
+
+```python
+async def on_message(bot, msg):
+    if msg["mentions_me"]:
+        user = await bot.get_user(msg["sender_id"])
+        await bot.send_message(text=f"hi @{user['nick_name']}!", msg=msg, mentions={user["nick_name"]: msg["sender_id"]})
+```
+
+`msg["mentions"]` has the ids of everyone tagged and `msg["mentions_all"]` is `True` for @everyone. To tag people, write `@name` in the text and pass `mentions={name: user_id}`; the id `"0"` tags the whole group.
+
+### Group events
+
+```python
+# plugins/welcome.py
+async def on_group_event(bot, event):
+    if event["type"] == "added" and not event["about_me"]:
+        names = ", ".join(p["nickname"] for p in event["targets"])
+        await bot.send_message(event["conv_id"], f"welcome {names}!")
+```
+
+`event["type"]` is one of `created`, `added`, `joined`, `join_request`, `removed`, `left`, `admin`, `demoted`, `owner`, `renamed`, `photo`, `description`, `background`, `settings`, `name_reset`, `stranger`, `safety` or `other`. `actors` are the people who did it and `targets` the ones it happened to (`uid`, `nickname`, `sec_uid`). It also has `group_name` when the name changes, `changes` in `settings` (`invite_link` and `join_approval`, on or off), `status` in `join_request` (`pending`, `approved`, `denied` or `closed`, with its `request_id`), `text` with a readable summary, and `about_me` when the bot is one of the targets.
+
+When the bot itself leaves or is removed it gets `removed` with `about_me`: TikTok doesn't tell which of the two it was.
+
+Events with a visible notice also reach `on_message` with `msg["kind"] == "group_event"`, except the ones caused by the bot's own account.
 
 ### What happens on reload
 
@@ -127,11 +168,90 @@ So don't keep important state at module level. Store it on the `bot` object, in 
 
 | Command | Description |
 |---|---|
-| `/ping` | Replies `pong` and deletes it after 3 s |
+| `/ping` | Replies `pong` and unsends it after 3 s |
 | `/info` | Shows the sender's username and user ID |
 | `/react [emoji]` | Reacts to the message |
+| `/streak` | Days of the chat's streak and time left to keep it |
 | `/menu` | Lists the available commands |
-| `/dl` | Downloads the quoted sticker to `stickers/` |
+| `/dl` | As a reply to a video, photo or sticker: downloads it to `downloads/` |
+
+The bot never answers a shared video or photo on its own, only when someone asks with `/dl`. To reply with a link instead of saving the file, set `UPLOAD_URL` in `plugins/download.py` to a host that takes a multipart POST with a `file` field and returns `{"url": "..."}`.
+
+### Message requests
+
+Message requests are accepted automatically so strangers can use the bot. Set `AUTO_ACCEPT_REQUESTS = False` in `config.py` to handle them yourself with `bot.get_requests()` and `bot.accept_request(conv_id)`.
+
+## Local API
+
+Start the bot with `--api` to control it from other programs:
+
+```bash
+python main.py --api          # http://127.0.0.1:3102
+python main.py --api 8080     # another port
+```
+
+Every call needs the token from `RELTTK_API_TOKEN` or, if it isn't set, the one generated in `.api_token`:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:3102/api/conversations
+
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"conv_id": "0:1:123:456", "text": "hello"}' \
+     http://127.0.0.1:3102/api/messages/send
+```
+
+Real-time events arrive over a WebSocket as `{"event", "session", "data"}`:
+
+```js
+const ws = new WebSocket(`ws://127.0.0.1:3102/api/events?token=${token}&events=message,reaction`);
+ws.onmessage = (e) => console.log(JSON.parse(e.data));
+```
+
+Events: `status`, `message`, `sent`, `reaction`, `delete`, `group_event`, `poll_vote`, `pin`, `typing`, `read`, `streak`, `streak_expiring`, `log`. Leave `events` out to get all of them.
+
+<details>
+<summary><b>Endpoints</b></summary>
+
+<br>
+
+With more than one account running, add `?session=<username>` (or the `X-Session` header). Errors come as `{"ok": false, "error": "..."}`. IDs are strings because they don't fit in a JavaScript number.
+
+| Endpoint | Parameters |
+|---|---|
+| `GET /health` | No token needed |
+| `GET /api/sessions` | |
+| `POST /api/sessions/{name}/start` · `/stop` | `stop` keeps the saved login |
+| `GET /api/conversations` | `type`: `all`, `private`, `groups`, `requests` |
+| `GET /api/conversations/info` | `conv_id`. Groups include their members |
+| `GET /api/conversations/members` | `conv_id` |
+| `POST /api/conversations/create` | `members` (user ids), `name` |
+| `POST /api/conversations/members` | `conv_id`, `add`, `remove` (lists of user ids) |
+| `POST /api/conversations/admin` | `conv_id`, `user_id`, `value` |
+| `POST /api/conversations/transfer` | `conv_id`, `user_id` of the new owner |
+| `POST /api/conversations/nickname` | `conv_id`, `nickname` (the bot's, in a group) |
+| `POST /api/conversations/leave` · `/dissolve` · `/delete` | `conv_id` |
+| `POST /api/conversations/open` | `user_id`. Returns the `conv_id` of the private chat |
+| `GET /api/conversations/join-requests` | `conv_id` |
+| `POST /api/conversations/join-requests` | `request_id`, `value` (`false` to deny) |
+| `POST /api/conversations/edit` | `conv_id`, `name`, `description` (groups) |
+| `POST /api/conversations/accept` · `/read` | `conv_id` |
+| `POST /api/conversations/pin` · `/mute` · `/typing` | `conv_id`, `value` (default `true`) |
+| `GET /api/streaks` | |
+| `GET /api/messages` | Local cache: `conv_id`, `limit` |
+| `GET /api/messages/history` | `conv_id`, `count`, `cursor` (use `next_cursor` to go back) |
+| `GET /api/messages/download` | `id` |
+| `POST /api/messages/send` | `conv_id` and one of `text`, `video_id`, `profile`, `live` (username), `gif` (address), `music` (id); `reply_to` and `mentions` (`{name: user id}`) with `text` |
+| `POST /api/messages/photo` · `/video` | `conv_id` in the query and the file as the body |
+| `POST /api/messages/react` | `id`, `emoji`, `remove` |
+| `POST /api/messages/delete` | `id`, `everyone` |
+| `GET /api/users/{user_id}` | |
+| `POST /api/users/{user_id}/block` | `value` (`false` to unblock) |
+| `GET /api/profiles/{username}` · `/api/items/{id}` · `/api/music/{id}` | |
+
+</details>
+
+> [!WARNING]
+> The token gives full control of the account. The API only listens on your own machine; if you change that with `--api-host`, put it behind HTTPS.
 
 ## How it works
 
@@ -139,11 +259,13 @@ So don't keep important state at module level. Store it on the `bot` object, in 
 flowchart LR
     WS["TikTok IM WebSocket"] -- "protobuf" --> C["client.py<br/>decode and dispatch"]
     C --> P["plugins/*.py<br/>on_message · on_reaction · on_delete"]
-    P -- "send · react · download" --> A["core/api.py"]
+    P -- "send · react · typing" --> WS
+    P -- "history · profiles · downloads" --> A["core/api.py · core/im.py"]
     A -- "signed requests<br/>X-Dynosaur + X-Gnarly" --> T["TikTok web API"]
+    C -. "optional" .-> S["apiserver.py<br/>local HTTP + WebSocket"]
 ```
 
-`client.py` keeps the WebSocket alive, decodes the protobuf frames into plain dicts and stores them in the local cache. `core/api.py` builds the HTTP calls (send, react, history, downloads) and `core/signer_client.py` signs them with the pure-Python signers in `signers/`.
+`client.py` keeps the WebSocket alive, turns each frame into a plain dict (`core/messages.py`) and stores it in the local cache. Messages, reactions and typing go out through the same WebSocket. Everything else is HTTP: `core/im.py` for the messaging endpoints and `core/api.py` for the rest, signed by `core/signer_client.py` with the pure-Python signers in `signers/`.
 
 ## API reference
 
@@ -153,37 +275,85 @@ flowchart LR
 <br>
 
 ```python
-# messages
-await bot.send_message(text="hello!", msg=msg)
-await bot.delete_message(msg=msg)
-await bot.send_video(msg["conv_id"], "7123456789")   # share a TikTok video
+# messages: returns the ids once TikTok confirms, raises SendError if it refuses
+server_id, client_id = await bot.send_message(text="hello!", msg=msg)    # replies to msg
+await bot.send_message(conv_id, "hello!")                                # without quoting
+await bot.send_video(conv_id, "7123456789")            # share a TikTok video or photo post
+await bot.send_profile(conv_id, "username")            # share a profile card
+await bot.send_photo(conv_id, "photo.jpg")             # a path or the bytes: JPEG, PNG, WebP or GIF
+await bot.send_video_file(conv_id, "clip.mp4")         # your own video
+await bot.send_gif(conv_id, "https://media.tenor.com/...webp")
+await bot.send_music(conv_id, "7016547803243022337")   # share a sound
+await bot.send_live(conv_id, "username")               # share someone's LIVE
+await bot.delete_message(msg=msg)                      # delete for me, anyone's message
+await bot.delete_message_everyone(conv_id, server_id)  # unsend the bot's own message, up to 24 h
 
-# reactions
+# reactions, typing, read
 await bot.send_reaction(emoji="🔥", msg=msg)
 await bot.remove_reaction(emoji="🔥", msg=msg)
+await bot.send_typing(conv_id)                         # lasts about 4 s
+await bot.mark_read(conv_id)
+seen = await bot.is_seen(bot.get_message(client_id))   # private chats
 
 # users and content
-user = await bot.get_user(msg["sender_id"])           # user["unique_id"], user["nick_name"]
-detail = await bot.get_item("7123456789")             # video detail
-track = await bot.get_music("7123456789")             # music detail
+user = await bot.get_user(msg["sender_id"])            # user["unique_id"], user["nick_name"]
+info = await bot.get_profile("username")               # info["user"], info["stats"]
+found = await bot.search_users("keyword")
+following = await bot.get_following()                  # follow_status 2 = friends
+detail = await bot.get_item("7123456789")              # video detail
+track = await bot.get_music("7123456789")              # music detail
+live = await bot.is_live(msg["live_room_id"])
+await bot.block_user(user_id)                          # unblock_user(user_id)
 
-# conversations
+# conversations: name, unread, is_group, pinned, muted, starred, blocked, streak, last_message...
 convs = await bot.get_conversations()
 groups = await bot.get_groups()
 privates = await bot.get_private_chats()
-msgs = await bot.fetch_history(msg["conv_id"], count=20)
+requests = await bot.get_requests()                    # accept_request(conv_id)
+chat = await bot.get_conversation(conv_id)             # one chat, up to date
+conv_id = await bot.get_chat_with(user_id)             # private chat with someone
+await bot.delete_conversation(conv_id)                 # only on the bot's side
+group = await bot.get_group(conv_id)                   # + description, owner_uid, my_role, created_at, join_approval...
+members = await bot.get_group_members(conv_id)         # uid, role, me, username, nickname, group_nickname, avatar
+typing = bot.who_is_typing(conv_id)                    # user ids
+await bot.edit_group(conv_id, name="New name", description="About us")      # the bot must be an admin
+conv_id = await bot.create_group([user_id], "My group")                    # the bot is the owner
+failed = await bot.add_members(conv_id, [user_id])     # ids that couldn't be added
+failed = await bot.remove_members(conv_id, [user_id])
+await bot.set_admin(conv_id, user_id, True)            # only the owner can
+await bot.transfer_group(conv_id, user_id)             # give the group to someone else, can't be undone
+await bot.set_group_nickname(conv_id, "Botty")         # the bot's name in that group
+await bot.leave_group(conv_id)
+await bot.dissolve_group(conv_id)                      # closes it for everyone, can't be undone
+waiting = await bot.get_join_requests(conv_id)         # request_id, uid, time, invited_by
+await bot.answer_join_request(request_id, approve=True)
+info = await bot.read_group_link("https://tiktok.me/group/...")            # conv_id, invite_id, name
+await bot.set_pinned(conv_id, True)
+await bot.set_muted(conv_id, True)
+
+# streaks, the closest to being lost first
+for s in await bot.get_streaks():
+    print(s["conv_id"], s["days"], s["status"], s["seconds_left"])   # status: "lit" or "at_risk"
+streak = bot.get_streak(conv_id)                       # one chat, None if there isn't any
+
+# history, newest first
+msgs = await bot.fetch_history(conv_id, count=20)
+page = await bot.fetch_history_page(conv_id, count=20)
+older = await bot.fetch_history_page(conv_id, cursor=page["next_cursor"])   # if page["has_more"]
+
+now = await bot.fetch_message(msg)                     # one message as it is now, None if it's gone
 
 # local cache
-cached = bot.get_message(msg["msg_id"])
-recent = bot.get_messages(msg["conv_id"], limit=50)
+cached = bot.get_message(msg["server_id"])
+recent = bot.get_messages(conv_id, limit=50)
 
-# downloads: stickers, videos and voice notes
-result = await bot.download(msg)
+# downloads: stickers, photos, videos and photo posts
+result = await bot.download(msg)                       # or bot.download_item("7123456789")
 if result:
     data, filename = result
 
 # debugging the protobuf
-raw = await bot.fetch_history_raw(msg["conv_id"], count=20)
+raw = await bot.fetch_history_raw(conv_id, count=20)
 parsed = bot._proto_to_dict(raw)
 ```
 
@@ -196,18 +366,29 @@ parsed = bot._proto_to_dict(raw)
 
 | Field | Description |
 |---|---|
+| `kind` | `text`, `video`, `photo` (post), `image`, `video_message`, `sticker`, `voice`, `call`, `music`, `profile`, `live`, `story`, `comment`, `card`, `poll`, `app_card` (streak pet...), `gif`, `group_invite`, `system`, `group_event`, `recalled` or `unsupported` |
 | `text` | Message text |
 | `sender_id` | Sender's user ID |
 | `conv_id` | Conversation ID |
-| `msg_id` | Message ID |
-| `msg_type` | Internal type (used for reactions and deletes) |
-| `awe_type` | Content type, see the table below |
 | `is_group` | `True` in group chats |
-| `video_id` | Video ID (`awe_type` 800 / 810) |
-| `sticker_url` | Sticker URL (`awe_type` 1805) |
-| `voice_id` | Voice note ID (`awe_type` 1813) |
-| `quoted_text` | Text of the quoted message |
-| `quoted_awe_type` | Content type of the quoted message |
+| `own` | `True` if the bot sent it (history and cache) |
+| `time` | When it was sent, in ms |
+| `server_id` | Message ID |
+| `client_msg_id` | ID given by the sender's device |
+| `msg_id` / `msg_type` | Position in the chat / message ID as a number (older names) |
+| `awe_type` | TikTok's content type, see the table below |
+| `video_id`, `video_creator` | Shared video or photo post |
+| `image_url`, `image_key` | Photo and the key that decrypts it; `bot.download(msg)` does both |
+| `video_url`, `video_duration` | Video recorded or sent from the gallery, and seconds. Live messages get the link a bit later: `bot.download(msg)` looks for it |
+| `sticker_url`, `sticker_id` | Sticker or GIF |
+| `group_invite` | `{"invite_id", "conv_id", "name", "member_count", "avatar", "inviter"}` |
+| `voice_duration` | Voice note length. TikTok doesn't give the audio to the web client |
+| `call_status`, `call_duration` | `ended`, `missed`, `cancelled` or `interrupted`, and seconds |
+| `poll` | `{"id", "question", "options", "ends_at"}` |
+| `group_event` | What happened, in `group_event` messages |
+| `mentions`, `mentions_me`, `mentions_all` | Who is tagged |
+| `quoted_msg_id`, `quoted_text`, `quoted_awe_type`, `quoted_video_id` | The message it replies to |
+| `reactions` | `[{"emoji", "users"}]` |
 | `proto` | Raw protobuf fields as a dict |
 
 </details>
@@ -219,17 +400,24 @@ parsed = bot._proto_to_dict(raw)
 
 | Value | Type |
 |---|---|
-| `1` | Text |
+| `0` / `700` / `703` | Text / text / reply |
 | `22` | Music |
 | `25` | User profile |
 | `40` | Video comment |
 | `800` / `810` | Video / photo |
 | `1021` | Live stream |
 | `1025` | Story |
+| `1802` | Photo |
+| `1803` | Video (recorded or from the gallery) |
 | `1805` | Sticker |
 | `1813` | Voice note |
 | `1814` | Greeting card |
-| `50001` | Group event |
+| `1823` | Call |
+| `1825` | Poll |
+| `2000` | Interactive card (streak pet) |
+| `502` | GIF |
+| `1031xx` | Group event |
+| `103301` | Group invitation |
 
 </details>
 
@@ -240,17 +428,24 @@ parsed = bot._proto_to_dict(raw)
 
 ```
 ReLttk/
-├── main.py               entry point and console commands
-├── client.py             WebSocket client, dispatch, cache, history
-├── qrlogin.py            QR login with 2FA
+├── main.py               entry point, accounts and console commands
+├── client.py             WebSocket client, dispatch, cache, bot methods
+├── apiserver.py          optional local HTTP + WebSocket API
+├── qrlogin.py            QR login with 2FA, saved sessions
 ├── browsercookies.py     cookie import from local browsers
 ├── config.py
 ├── core/
-│   ├── api.py            HTTP endpoints (send, react, inbox, history…)
-│   ├── proto.py          protobuf encoding and decoding
+│   ├── api.py            TikTok web endpoints (users, videos, search…)
+│   ├── im.py             messaging: frames, inbox, history, settings
+│   ├── messages.py       protobuf messages to plain dicts
+│   ├── media.py          photo decryption and video addresses
+│   ├── upload.py         photo and video uploads
+│   ├── http.py           cookies, device and signed requests
+│   ├── pb.py             protobuf reader and writer
 │   └── signer_client.py  request signing
 ├── signers/              X-Dynosaur, X-Gnarly, X-Bogus in pure Python
-├── plugins/              ping, info, react, menu, videodl, stickerdl
+├── plugins/              ping, info, react, menu, download, streak
+├── tests/                offline tests (pytest)
 └── session/              saved sessions (one JSON per account)
 ```
 
@@ -258,10 +453,80 @@ ReLttk/
 
 ## Multiple accounts
 
-Each account gets its own file in `session/`. The bot loads the first one it finds, so to switch accounts move or rename the files.
+Each account gets its own file in `session/` and they all run at the same time. Type `add` in the console to log in with another one.
 
 > [!CAUTION]
 > `session/` holds your login cookies. Never commit it or share it.
+
+## Changelog
+
+<img src="assets/whats-new.svg" alt="What's new: groups, media, streaks and a local API" width="100%">
+
+### 2026-12-24
+
+The biggest update so far: the messaging side was rewritten and the bot can do a lot more in chats and groups.
+
+| | |
+|---|---|
+| **Local API** | `python main.py --api` opens an HTTP + WebSocket API protected by a token ([#3](https://github.com/Linkmail16/ReLttk-TikTok-Client-Bot/issues/3), thanks [@SeremTitus](https://github.com/SeremTitus)). |
+| **Groups** | Create them, add and remove people, choose admins, rename, answer join requests, and `on_group_event` for everything that happens inside. |
+| **Media** | Send photos and videos from your disk, GIFs, sounds, profiles and LIVEs. Download the photos and videos people send. |
+| **Streaks** | Days, time left and a warning before one is lost, plus the `/streak` command. |
+| **Chats** | Mentions, pin, mute, message requests, mark as read, seen status and who is typing. |
+| **Unsend that works** | `delete_message_everyone` really unsends and `delete_message` removes it on your side. |
+| **Signing** | Updated to webmssdk 5.3.3 and checked byte by byte against tiktok.com. |
+
+<details>
+<summary><b>Fixed</b></summary>
+
+<br>
+
+| Area | What was wrong |
+|---|---|
+| **Shared videos** | The bot answered every shared video on its own. Now it only downloads when someone asks with `/dl` ([#4](https://github.com/Linkmail16/ReLttk-TikTok-Client-Bot/issues/4)). |
+| **Chats** | `get_private_chats()` was always empty and `unread` counted every message in the chat. |
+| **Groups** | Reactions and deletions were never detected. |
+| **Downloads** | Videos failed with HTTP 403 when the main address was rejected. Now the mirrors are tried. |
+| **Quoted messages** | `/dl` and `get_message()` couldn't find messages that had arrived live. |
+| **Connection** | An error in one message dropped the connection, and TikTok's certificate wasn't verified. |
+| **Login** | A failed login was retried in a loop, which got accounts rate limited. |
+| **Privacy** | Error details and local file paths are no longer sent to the chat. |
+
+</details>
+
+<details>
+<summary><b>Upgrading from the previous version</b></summary>
+
+<br>
+
+Run `pip install -r requirements.txt` again, there are new dependencies. If you wrote your own plugins, check these:
+
+| Before | Now |
+|---|---|
+| `send_message` returned right away | It waits for TikTok, returns `(server_id, client_id)` and raises `SendError` if the message is refused. `wait=0` skips the wait |
+| `plugins/videodl.py`, `plugins/stickerdl.py` | `plugins/download.py`, and files go to `downloads/` |
+| `core/proto.py` | `core/pb.py`, `core/im.py` and `core/messages.py` |
+| Internal `50001` commands for group events | `on_group_event`, or messages with `kind` = `group_event` |
+| Voice note downloads | Removed. TikTok doesn't give the audio to the web client, so it never worked |
+
+</details>
+
+<details>
+<summary><b>2026-10-12</b></summary>
+
+<br>
+
+| | |
+|---|---|
+| **2FA** | QR login handles it when TikTok asks to verify your identity. |
+| **History** | Paginated conversation history and a local SQLite cache of messages. |
+| **Conversations** | List and filter groups and private chats. |
+| **Cookies** | Log in from a cookies file or straight from your browser. |
+| **Stickers** | `/dl` saves the sticker you reply to. |
+
+</details>
+
+Every change, one by one, is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Disclaimer
 
@@ -270,7 +535,7 @@ Each account gets its own file in `session/`. The bot loads the first one it fin
 
 ## Contributing
 
-This started as a personal project and is still early, so expect rough edges. Bug reports, fixes and new plugins are very welcome: open an issue or a pull request.
+This started as a personal project and is still early, so expect rough edges. Bug reports, fixes and new plugins are very welcome: open an issue or a pull request. Run the tests with `python -m pytest tests` (they don't touch TikTok).
 
 If ReLttk is useful to you, a star helps other people find it.
 

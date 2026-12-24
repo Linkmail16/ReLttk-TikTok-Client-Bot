@@ -12,6 +12,8 @@ MENU_TEXT = (
     "/ping — check if the bot is alive\n"
     "/info — show your profile\n"
     "/react [emoji] — react to the message\n"
+    "/dl — reply to a video, photo or sticker to download it\n"
+    "/streak — days and time left of our streak\n"
     "/menu — show this menu"
 )
 

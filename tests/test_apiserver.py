@@ -1,0 +1,163 @@
+import asyncio
+
+import pytest
+from conftest import mod
+from helpers import PRIVATE, SERVER_ID, body
+
+pytest.importorskip("aiohttp")
+from aiohttp.test_utils import TestClient, TestServer
+
+apiserver, messages, log = mod("apiserver"), mod("core.messages"), mod("log")
+AUTH = {"Authorization": "Bearer secret"}
+
+
+class Manager:
+    def __init__(self, bot):
+        self.clients = {"me": bot}
+
+    def status(self):
+        return [{"running": True, **c.status()} for c in self.clients.values()]
+
+    def start(self, name):
+        return name == "me"
+
+    def stop(self, name):
+        return name in self.clients
+
+
+def serve(bot, scenario):
+    async def go():
+        server = apiserver.ApiServer(Manager(bot), "secret")
+        async with TestClient(TestServer(server.app())) as c:
+            await scenario(server, c)
+    asyncio.run(go())
+
+
+def test_token_is_required(bot):
+    async def scenario(server, c):
+        assert (await c.get("/health")).status == 200
+        for path in ("/api/sessions", "/api/messages", "/api/sessions?token=secret", "/api/events", "/api/events?token=no"):
+            assert (await c.get(path)).status == 401, path
+        assert (await c.get("/api/sessions", headers={"Authorization": "Bearer no"})).status == 401
+        assert (await c.options("/api/sessions")).status == 204
+        r = await c.get("/api/sessions", headers=AUTH)
+        assert r.status == 200 and (await r.json())["sessions"][0]["running"] is True
+    serve(bot, scenario)
+
+
+def test_messages_and_send(bot):
+    calls = []
+
+    async def send_message(conv_id, text, msg=None, mentions=None):
+        calls.append((conv_id, text, msg and msg["server_id"]))
+        return SERVER_ID, "cid"
+    bot.send_message = send_message
+    bot._store_msg(messages.parse_message(body({"text": "hi"}), "100"))
+
+    async def scenario(server, c):
+        r = await (await c.get("/api/messages", headers=AUTH, params={"conv_id": PRIVATE})).json()
+        m = r["messages"][0]
+        assert m["text"] == "hi" and m["msg_type"] == str(SERVER_ID) and "proto" not in m
+        r = await c.post("/api/messages/send", headers=AUTH, json={"conv_id": PRIVATE, "text": "yo", "reply_to": str(SERVER_ID)})
+        assert await r.json() == {"ok": True, "server_id": str(SERVER_ID), "client_id": "cid", "confirmed": True}
+        for bad in ({"conv_id": PRIVATE, "text": "@a", "mentions": ["a"]}, {"conv_id": PRIVATE}, {"text": "x"}, {"conv_id": PRIVATE, "text": "x", "video_id": "1"}, []):
+            assert (await c.post("/api/messages/send", headers=AUTH, json=bad)).status == 400
+        assert (await c.post("/api/messages/send", headers=AUTH, data="{")).status == 400
+        r = await c.post("/api/messages/send", headers=AUTH, json={"conv_id": PRIVATE, "text": "x", "reply_to": "404"})
+        assert r.status == 404
+        assert (await c.get("/api/messages?limit=x", headers=AUTH)).status == 400
+        assert (await c.get("/api/messages?session=other", headers=AUTH)).status == 404
+    serve(bot, scenario)
+    assert calls == [(PRIVATE, "yo", str(SERVER_ID))]
+
+
+def test_photo_and_gif(bot):
+    calls = []
+
+    async def send_photo(conv_id, data):
+        calls.append((conv_id, data))
+        return 5, "cid"
+
+    async def send_gif(conv_id, url):
+        calls.append((conv_id, url))
+        return 0, "cid"
+    bot.send_photo, bot.send_gif = send_photo, send_gif
+
+    async def scenario(server, c):
+        r = await c.post("/api/messages/photo?conv_id=7", headers=AUTH, data=b"\x89PNG" + b"0" * 2**21)
+        assert (await r.json())["server_id"] == "5"
+        assert (await c.post("/api/messages/photo?conv_id=7", headers=AUTH)).status == 400
+        r = await c.post("/api/messages/send", headers=AUTH, json={"conv_id": "7", "gif": "https://x/a.webp"})
+        assert await r.json() == {"ok": True, "server_id": "", "client_id": "cid", "confirmed": False}
+    serve(bot, scenario)
+    assert [len(x) for _, x in calls] == [2**21 + 4, len("https://x/a.webp")]
+
+
+def test_group_members(bot):
+    calls = []
+
+    async def add(conv_id, uids):
+        calls.append(("add", conv_id, uids))
+        return ["2"]
+
+    async def remove(conv_id, uids):
+        calls.append(("remove", conv_id, uids))
+        return []
+
+    async def closed(conv_id):
+        calls.append(("dissolve", conv_id))
+    bot.add_members, bot.remove_members, bot.dissolve_group = add, remove, closed
+
+    async def scenario(server, c):
+        url = "/api/conversations/members"
+        r = await c.post(url, headers=AUTH, json={"conv_id": "7", "add": ["1", 2], "remove": ["3"]})
+        assert await r.json() == {"ok": True, "failed": ["2"]}
+        for bad in ({"conv_id": "7"}, {"conv_id": "7", "add": "1"}, {"conv_id": "7", "add": ["x"]}):
+            assert (await c.post(url, headers=AUTH, json=bad)).status == 400
+        assert (await c.post("/api/conversations/dissolve", headers=AUTH, json={"conv_id": "7"})).status == 200
+        assert (await c.post("/api/conversations/explode", headers=AUTH, json={"conv_id": "7"})).status in (404, 405)
+        assert (await c.post("/api/conversations/open", headers=AUTH, json={"user_id": "x"})).status == 400
+    serve(bot, scenario)
+    assert calls == [("remove", "7", ["3"]), ("add", "7", ["1", "2"]), ("dissolve", "7")]
+
+
+def test_errors_dont_leak(bot):
+    async def boom():
+        raise RuntimeError("C:\\secret\\path")
+
+    async def refused():
+        raise mod("client").SendError("not connected to TikTok")
+    bot.get_conversations = boom
+    bot.get_groups = refused
+
+    async def scenario(server, c):
+        r = await c.get("/api/conversations", headers=AUTH)
+        assert r.status == 500 and "secret" not in await r.text()
+        r = await c.get("/api/conversations?type=groups", headers=AUTH)
+        assert r.status == 502 and "not connected" in (await r.json())["error"]
+    serve(bot, scenario)
+
+
+def test_events(bot):
+    async def scenario(server, c):
+        async with c.ws_connect("/api/events?token=secret&events=message,log,status") as ws:
+            assert (await ws.receive_json(timeout=2))["event"] == "status"
+            server.publish("me", "typing", {})
+            server.publish("me", "message", {"msg_type": SERVER_ID})
+            got = await ws.receive_json(timeout=2)
+            assert got == {"event": "message", "session": "me", "data": {"msg_type": str(SERVER_ID)}}
+            await asyncio.to_thread(server._on_log, "info", "lttk", "hello")
+            assert (await ws.receive_json(timeout=2))["data"]["text"] == "hello"
+        await asyncio.sleep(0.05)
+        assert not server._queues
+        assert (await c.get("/api/events?token=secret&events=nope")).status == 400
+    serve(bot, scenario)
+
+
+def test_generated_token_is_kept(tmp_path, monkeypatch):
+    monkeypatch.delenv("RELTTK_API_TOKEN", raising=False)
+    monkeypatch.setattr(apiserver, "_TOKEN_FILE", str(tmp_path / "t"))
+    token = apiserver.load_token()
+    assert len(token) > 30 and apiserver.load_token() == token
+    monkeypatch.setenv("RELTTK_API_TOKEN", "mine")
+    assert apiserver.load_token() == "mine"

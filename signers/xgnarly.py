@@ -172,6 +172,16 @@ def _kpv():
     return (time.time_ns() // 1000) & 0xFFFFFFFF
 
 
+_session_f8 = None
+
+
+def session_f8():
+    global _session_f8
+    if _session_f8 is None:
+        _session_f8 = _kpv()
+    return _session_f8
+
+
 def _grb(key_bytes, ciphertext):
     pos = 0
     for b in key_bytes:
@@ -255,14 +265,14 @@ def _ejw(qs, body, ua, envcode, ubcode, ts, canvas, f8, version, scm_ver, total_
         9: version,
     }
 
-    if version in ("5.1.1", "5.1.2", "5.1.3", "5.2.0", "5.2.1", "5.3.0", "5.3.1", "5.3.2"):
+    if version in ("5.1.1", "5.1.2", "5.1.3", "5.2.0", "5.2.1", "5.3.0", "5.3.1", "5.3.2", "5.3.3"):
         obj[10] = scm_ver
         obj[11] = 1
-    if version in ("5.1.3", "5.2.0", "5.2.1", "5.3.0", "5.3.1", "5.3.2"):
+    if version in ("5.1.3", "5.2.0", "5.2.1", "5.3.0", "5.3.1", "5.3.2", "5.3.3"):
         obj[12] = total_reqs
-        obj[13] = enc_reqs
+        obj[13] = total_reqs + enc_reqs if version == "5.3.3" else enc_reqs
         obj[14] = _ptk(envcode, ts, f8)
-    if version in ("5.2.1", "5.3.0", "5.3.1", "5.3.2"):
+    if version in ("5.2.1", "5.3.0", "5.3.1", "5.3.2", "5.3.3"):
         obj[15] = _mbs(ts, canvas, f8)
 
     obj[len(obj) + 1] = _znd(obj)
@@ -271,6 +281,8 @@ def _ejw(qs, body, ua, envcode, ubcode, ts, canvas, f8, version, scm_ver, total_
     if version in ("5.1.0", "5.2.0", "5.2.1", "5.3.0"):
         key_order = list(range(len(obj)))
         _dxh(key_order)
+    elif version == "5.3.3":
+        key_order = [10, 12, 7, 4, 8, 0, 9, 5, 11, 1, 3, 6, 2, 16, 13, 15, 14]
     else:
         key_order = [idx for idx in [0, 12, 15, 13, 4, 8, 11, 7, 5, 3, 10, 14, 6, 9, 1, 2] if idx in obj]
 
@@ -350,7 +362,7 @@ def pack(qs, body, ua, ubcode=0, canvas=1245783967,
     if timestamp is None:
         timestamp = int(time.time())
     if field8 is None:
-        field8 = _kpv()
+        field8 = session_f8() if version == "5.3.3" else _kpv()
 
     obj, generated_order = _ejw(
         qs, body, ua, envcode, ubcode, timestamp, canvas, field8,

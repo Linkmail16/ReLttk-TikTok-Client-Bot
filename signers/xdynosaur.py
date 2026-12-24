@@ -3,8 +3,7 @@ import json
 import struct
 import time
 
-from .xgnarly import ChaCha20, _grb, _kpv, _twc, _fwt
-
+from .xgnarly import ChaCha20, _grb, _kpv, _twc, _fwt, session_f8
 
 
 def _cvn(cipher, key_bytes):
@@ -167,7 +166,7 @@ FIXED_VALUE = bytes((94, 222, 223, 224, 0, 1))
 
 def _ecp(qs, body, ua, ubcode, canvas, version, scm_ver,
          ts, field8, total_reqs, enc_reqs, envcode,
-         ex_proof, ex_scm, ex_digest, ex_proof_hash):
+         ex_proof, ex_scm, ex_digest, ex_proof_hash, page="0"):
     entries = [
         (32, FIXED_VALUE), (33, FIXED_VALUE),
         (34, FIXED_VALUE), (35, _wjb("0")),
@@ -179,7 +178,7 @@ def _ecp(qs, body, ua, ubcode, canvas, version, scm_ver,
         (46, _fvs(_qpw(qs))),
         (47, _wjb(total_reqs)), (48, _fvs(_qpw(ua))),
         (49, _wjb(scm_ver)), (50, _wjb(ex_scm)),
-        (51, _wjb(ex_digest)), (52, _wjb(field8)), (53, _wjb("0")),
+        (51, _wjb(ex_digest)), (52, _wjb(field8)), (53, _wjb(page)),
         (54, _wjb(ubcode)), (55, _wjb("0")),
         (56, _fvs(_qpw(body) if ex_proof_hash is None else ex_proof_hash)),
     ]
@@ -196,11 +195,12 @@ def pack(qs, body, ua, ubcode=0, canvas=1245783967,
                        version="5.3.0", scm_version="1.0.0.382",
                        timestamp=None, field8=None, total_reqs=1,
                        enc_reqs=1, envcode=1, ex_proof=0,
-                       sign_type=1, mode=3, key_words=None):
+                       sign_type=1, mode=3, key_words=None,
+                       page="www.tiktok.com/"):
     if timestamp is None:
         timestamp = int(time.time())
     if field8 is None:
-        field8 = _kpv()
+        field8 = (session_f8() + 37) & 0xFFFFFFFF if version == "5.3.3" else _kpv()
 
     if version == "5.3.0":
         ex_scm = "1.0.0.2695"
@@ -209,14 +209,20 @@ def pack(qs, body, ua, ubcode=0, canvas=1245783967,
     elif version in ("5.3.1", "5.3.2"):
         ex_scm = "0"
         ex_digest = "0"
-        ex_proof_hash = None  
+        ex_proof_hash = None
+    elif version == "5.3.3":
+        ex_proof = ex_proof or 98025455
+        ex_scm = "1.0.0.3041"
+        ex_digest = "67504b672ee58c46e0937641fe8e42e5"
+        ex_proof_hash = 0x6BF745A9
     else:
         raise ValueError(f"unknown descriptor: {version}")
 
     payload = _ecp(
         qs, body, ua, ubcode, canvas, version, scm_version,
         timestamp, field8, total_reqs, enc_reqs, envcode,
-        ex_proof, ex_scm, ex_digest, ex_proof_hash
+        ex_proof, ex_scm, ex_digest, ex_proof_hash,
+        page=page if version == "5.3.3" else "0",
     )
 
     if key_words is None:
