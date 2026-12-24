@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-24, cards and pins
+
+### Added
+- `send_card`: greeting cards with a title, a text and a signature
+- `pin_message`, `unpin_message` and `get_pinned_messages`, in private chats and groups
+- The same in the API: `card` in `/api/messages/send`, `/api/messages/pin` and `/api/messages/pinned`
+
+### Fixed
+- Greeting cards showed their title instead of their text
+
 ## 2026-12-24, fixes
 
 ### Added

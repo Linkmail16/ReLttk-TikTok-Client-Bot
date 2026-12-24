@@ -150,6 +150,9 @@ def test_poll_pet_and_greeting_cards():
 
     m = parse(body(ctype=1814, tail=f_bytes(20, f_bytes(15, f_bytes(2, f_str(1, "hello there"))))))
     assert (m["kind"], m["greeting_card_text"]) == ("card", "hello there")
+    sent = im.card_body(PRIVATE, SHORT, "enjoy", "Ann", "Botty", "cid")
+    m = parse(body(ctype=1814, tail=f_bytes(20, pb.parse(sent).bytes(13))))
+    assert [m[f"greeting_card_{k}"] for k in ("title", "text", "signature")] == ["Ann", "enjoy", "Botty"]
 
 
 def test_silent_group_changes():
