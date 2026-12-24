@@ -98,14 +98,19 @@ class ApiServer:
             web.post("/api/messages/react", self.react),
             web.post("/api/messages/delete", self.delete),
             web.get("/api/messages/pinned", self.pinned),
+            web.get("/api/messages/readers", self.readers),
+            web.post("/api/translate", self.translate),
+            web.get("/api/search/videos", self.search_videos),
             web.post("/api/messages/pin", self.pin),
             web.get("/api/users/{user_id}", self.user),
             web.get("/api/users/{user_id}/avatar", self.avatar),
             web.post("/api/users/{user_id}/block", self.block),
             web.get("/api/profiles/{username}", self.profile),
             web.get("/api/profiles/{username}/videos", self.user_videos),
+            web.get("/api/profiles/{username}/reposts", self.reposts),
             web.get("/api/items/{item_id}", self.item),
             web.get("/api/items/{item_id}/comments", self.comments),
+            web.get("/api/items/{item_id}/subtitles", self.subtitles),
             web.get("/api/music/{music_id}", self.music),
             web.get("/api/music/{music_id}/download", self.music_file),
         ])
@@ -411,29 +416,37 @@ class ApiServer:
     async def send(self, request):
         client, body = self._client(request), await self._body(request, "conv_id")
         conv_id = str(body["conv_id"])
-        given = [k for k in ("text", "video_id", "video_url", "profile", "live", "gif", "music", "card", "poll") if body.get(k)]
+        given = [k for k in ("text", "video_id", "video_url", "profile", "live", "gif", "music", "card", "poll", "sticker", "invite") if body.get(k)]
         if len(given) != 1:
-            raise BadRequest("send exactly one of: text, video_id, video_url, profile, live, gif, music, card, poll")
+            raise BadRequest("send exactly one of: text, video_id, video_url, profile, live, gif, music, card, poll, sticker, invite")
+        who = {}
+        for key in ("visible_to", "hidden_from"):
+            if key in body:
+                who[key] = self._uids(body, key)
         if given == ["text"]:
             quoted = self._cached(client, body["reply_to"]) if body.get("reply_to") else None
             mentions = body.get("mentions")
             if mentions is not None and not isinstance(mentions, dict):
                 raise BadRequest("mentions must be an object: {name: user id}")
-            sent = await client.send_message(conv_id, str(body["text"]), msg=quoted, mentions=mentions)
+            sent = await client.send_message(conv_id, str(body["text"]), msg=quoted, mentions=mentions, **who)
         elif given == ["card"]:
             sent = await client.send_card(conv_id, str(body["card"]), str(body.get("title") or ""),
-                                          str(body.get("signature") or ""))
+                                          str(body.get("signature") or ""), **who)
         elif given == ["poll"]:
             options, hours = body.get("options"), body.get("hours", 24)
             if not isinstance(options, list) or isinstance(hours, bool) or not isinstance(hours, (int, float)):
                 raise BadRequest("a poll needs options (a list) and hours (a number)")
             sent = await client.send_poll(conv_id, str(body["poll"]), options,
-                                          multiple=self._flag(body, "multiple"), hours=hours)
+                                          multiple=self._flag(body, "multiple"), hours=hours, **who)
+        elif given == ["sticker"]:
+            sticker = str(body["sticker"])
+            sent = await client.send_sticker(conv_id, sticker if ":" in sticker else self._cached(client, sticker), **who)
         else:
             kind = given[0]
             method = {"video_id": client.send_video, "video_url": client.send_video_url, "profile": client.send_profile,
-                      "live": client.send_live, "gif": client.send_gif, "music": client.send_music}[kind]
-            sent = await method(conv_id, str(body[kind]))
+                      "live": client.send_live, "gif": client.send_gif, "music": client.send_music,
+                      "invite": client.send_group_invite}[kind]
+            sent = await method(conv_id, str(body[kind]), **who)
         return self._sent(sent)
 
     async def upload(self, request):
@@ -469,6 +482,28 @@ class ApiServer:
     async def comments(self, request):
         return _reply(comments=await self._client(request).get_comments(
             request.match_info["item_id"], self._int(request, "count", 20, 200)))
+
+    async def readers(self, request):
+        client = self._client(request)
+        return _reply(readers=await client.get_readers(self._cached(client, self._query(request, "id"))))
+
+    async def translate(self, request):
+        client, body = self._client(request), await self._body(request, "text")
+        return _reply(text=await client.translate(str(body["text"]), str(body.get("to") or "en")))
+
+    async def search_videos(self, request):
+        return _reply(videos=await self._client(request).search_videos(
+            self._query(request, "q"), self._int(request, "count", 12, 200)))
+
+    async def reposts(self, request):
+        return _reply(videos=await self._client(request).get_reposts(
+            request.match_info["username"], self._int(request, "count", 30, 200)))
+
+    async def subtitles(self, request):
+        text = await self._client(request).get_subtitles(request.match_info["item_id"], request.query.get("language", ""))
+        if text is None:
+            raise web.HTTPNotFound(reason="this video has no subtitles")
+        return _reply(text=text)
 
     async def music_file(self, request):
         result = await self._client(request).download_music(request.match_info["music_id"])
