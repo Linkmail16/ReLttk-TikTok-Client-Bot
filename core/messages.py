@@ -2,7 +2,7 @@ import base64
 import json
 import re
 
-from .im import conv_type_of, parse_background
+from .im import conv_type_of, parse_background, peer_of
 from .pb import Message, f_bytes, parse, read_varint
 
 _STICKER_URL = re.compile(rb"https://[A-Za-z0-9\-._~/:@!$&'()*+,;=%?]+")
@@ -254,6 +254,7 @@ def _parse_message(body: bytes, m: Message, obj: dict, own_uid: str) -> dict:
         "content":     raw_content,
         "awe_type":    awe,
         "time":        m.int(10),
+        "bubble":      str(m.msg(26, 7).int(1) or ""),
         "own":         bool(own_uid) and str(m.int(7)) == own_uid,
         "mentions":    mentioned, "mentions_me": bool(own_uid) and own_uid in mentioned, "mentions_all": "0" in mentioned,
         "video_id": "", "video_creator": "", "music_id": "", "music_title": "",
@@ -265,7 +266,7 @@ def _parse_message(body: bytes, m: Message, obj: dict, own_uid: str) -> dict:
         "comment_text": "", "comment_video_id": "", "comment_author_name": "", "comment_sticker_url": "",
         "profile_uid": "", "profile_sec_uid": "", "profile_name": "", "profile_username": "",
         "story_item_id": "", "story_uid": "", "story_title": "", "greeting_card_text": "",
-        "greeting_card_title": "", "greeting_card_signature": "",
+        "greeting_card_title": "", "greeting_card_signature": "", "greeting_card_design": "",
         "call_status": "", "call_duration": 0, "poll": None, "card_type": "", "group_invite": None,
         "group_event": None, "group_command": 0, "group_added": [], "group_removed": [],
         "quoted_msg_id": 0, "quoted_uid": "", "quoted_sec_uid": "", "quoted_awe_type": 0,
@@ -347,7 +348,8 @@ def _parse_message(body: bytes, m: Message, obj: dict, own_uid: str) -> dict:
     elif awe == 1814:
         written = card.msg(15, 2)
         msg.update(greeting_card_text=written.str(1) or _greeting_text(body),
-                   greeting_card_title=written.str(2), greeting_card_signature=written.str(3))
+                   greeting_card_title=written.str(2), greeting_card_signature=written.str(3),
+                   greeting_card_design=written.str(5))
     elif awe == 1825:
         poll = card.msg(25)
         options = [{"id": o.int(1), "text": o.msg(2).str(1)} for o in map(parse, poll.all(4))]
@@ -479,6 +481,18 @@ def parse_pin(body: bytes) -> dict | None:
         return None
     return {"conv_id": m.str(1), "is_group": conv_type_of(m.str(1)) == 2, "sender_id": found.group(1),
             "server_id": str(obj["target_message_id"]), "text": _system_text(obj), "time": m.int(10)}
+
+
+def parse_card_opened(body: bytes, own_uid: str) -> dict | None:
+    m = parse(body)
+    if m.int(6) != 1 or not m.str(21).startswith("greeting_card") or not own_uid or str(m.int(7)) != own_uid:
+        return None
+    target = str(_json(m.str(8)).get("target_message_id") or "")
+    if not target or _hidden_from(m.kv(9), own_uid):
+        return None
+    group = conv_type_of(m.str(1)) == 2
+    return {"conv_id": m.str(1), "is_group": group, "server_id": target, "notice_id": str(m.int(3)), "time": m.int(10),
+            "sender_id": "" if group else peer_of(m.str(1), own_uid)}
 
 
 def parse_join_list(body: Message) -> list[dict]:

@@ -8,11 +8,12 @@ from aiohttp import WSMsgType, web
 
 from . import log as _log
 from .client import SendError
+from .core import builder
 from .core.http import TikTokError
 
 _TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".api_token")
 _EVENTS = ("status", "message", "sent", "reaction", "delete", "group_event", "poll_vote", "pin", "typing", "read",
-           "streak", "streak_expiring", "call", "log")
+           "streak", "streak_expiring", "call", "card_opened", "log")
 _MAX_UPLOAD = 100 * 2**20
 _CORS = {
     "Access-Control-Allow-Origin":  "*",
@@ -81,6 +82,8 @@ class ApiServer:
             web.post("/api/conversations/join-requests", self.answer_join),
             web.post("/api/conversations/join-approval", self.join_approval),
             web.post("/api/conversations/edit", self.edit),
+            web.post("/api/conversations/background", self.background),
+            web.get("/api/bubbles", self.bubbles),
             web.post("/api/conversations/create", self.create),
             web.post("/api/conversations/members", self.change_members),
             web.post("/api/conversations/admin", self.admin),
@@ -105,6 +108,7 @@ class ApiServer:
             web.post("/api/messages/pin", self.pin),
             web.get("/api/users/{user_id}", self.user),
             web.get("/api/users/{user_id}/avatar", self.avatar),
+            web.get("/api/users/{user_id}/last_seen", self.last_seen),
             web.post("/api/users/{user_id}/block", self.block),
             web.get("/api/profiles/{username}", self.profile),
             web.get("/api/profiles/{username}/videos", self.user_videos),
@@ -371,6 +375,17 @@ class ApiServer:
         await client.edit_group(str(body["conv_id"]), **changes)
         return _reply()
 
+    async def background(self, request):
+        client, conv_id, data = self._client(request), self._query(request, "conv_id"), await request.read()
+        remove = request.query.get("remove") in ("1", "true")
+        if bool(data) == remove:
+            raise BadRequest("the body must be the photo, or use remove=true without a body")
+        await client.set_background(conv_id, data or None)
+        return _reply()
+
+    async def bubbles(self, request):
+        return _reply(bubbles=self._client(request).get_bubbles())
+
     async def streaks(self, request):
         return _reply(streaks=await self._client(request).get_streaks())
 
@@ -422,22 +437,47 @@ class ApiServer:
     async def send(self, request):
         client, body = self._client(request), await self._body(request, "conv_id")
         conv_id = str(body["conv_id"])
-        given = [k for k in ("text", "video_id", "video_url", "profile", "live", "gif", "music", "card", "poll", "sticker", "invite") if body.get(k)]
+        given = [k for k in ("text", "video_id", "video_url", "profile", "live", "gif", "music", "card", "poll", "sticker", "invite", "message", "comment", "banner", "pet_invite") if body.get(k)]
         if len(given) != 1:
-            raise BadRequest("send exactly one of: text, video_id, video_url, profile, live, gif, music, card, poll, sticker, invite")
+            raise BadRequest("send exactly one of: text, video_id, video_url, profile, live, gif, music, card, poll, sticker, invite, message, comment, banner, pet_invite")
         who = {}
         for key in ("visible_to", "hidden_from"):
             if key in body:
                 who[key] = self._uids(body, key)
+        if body.get("bubble"):
+            if given != ["text"]:
+                raise BadRequest("bubble only works with text")
+            who["bubble"] = body["bubble"]
         if given == ["text"]:
             quoted = self._cached(client, body["reply_to"]) if body.get("reply_to") else None
             mentions = body.get("mentions")
             if mentions is not None and not isinstance(mentions, dict):
                 raise BadRequest("mentions must be an object: {name: user id}")
             sent = await client.send_message(conv_id, str(body["text"]), msg=quoted, mentions=mentions, **who)
+        elif given == ["message"]:
+            message = body["message"]
+            if not isinstance(message, dict) or builder.read(message, [])[0] in ("photo", "video_file"):
+                raise BadRequest("message must be an object. To send files use /api/messages/photo or /video")
+            message = await client.generate_message(message, check=self._flag(body, "check", True))
+            sent = await client.relay_message(conv_id, message, check=False, **who)
+            return self._sent(sent, fixes=message["fixes"])
+        elif given == ["comment"]:
+            comment = body["comment"]
+            if not isinstance(comment, dict) or not comment.get("video_id") or not comment.get("comment_id"):
+                raise BadRequest("comment must be an object with video_id and comment_id")
+            sent = await client.send_comment(conv_id, str(comment["video_id"]), str(comment["comment_id"]), **who)
+        elif given == ["banner"]:
+            images = body.get("images")
+            if images is not None and not isinstance(images, list):
+                raise BadRequest("images must be a list")
+            sent = await client.send_banner(conv_id, str(body["banner"]), str(body.get("subtitle") or ""), images,
+                                            str(body.get("collection_id") or "1"), **who)
+        elif given == ["pet_invite"]:
+            sent = await client.send_pet_invite(conv_id, **who)
         elif given == ["card"]:
             sent = await client.send_card(conv_id, str(body["card"]), str(body.get("title") or ""),
-                                          str(body.get("signature") or ""), **who)
+                                          str(body.get("signature") or ""),
+                                          design=str(body.get("design") or "normal"), **who)
         elif given == ["poll"]:
             options, hours = body.get("options"), body.get("hours", 24)
             if not isinstance(options, list) or isinstance(hours, bool) or not isinstance(hours, (int, float)):
@@ -463,8 +503,8 @@ class ApiServer:
         return self._sent(await method(conv_id, data))
 
     @staticmethod
-    def _sent(sent: tuple[int, str]) -> web.Response:
-        return _reply(server_id=str(sent[0] or ""), client_id=sent[1], confirmed=bool(sent[0]))
+    def _sent(sent: tuple[int, str], **extra) -> web.Response:
+        return _reply(server_id=str(sent[0] or ""), client_id=sent[1], confirmed=bool(sent[0]), **extra)
 
     async def react(self, request):
         client, body = self._client(request), await self._body(request, "id", "emoji")
@@ -531,6 +571,9 @@ class ApiServer:
         if not user:
             raise web.HTTPNotFound(reason="user not found")
         return _reply(user=user)
+
+    async def last_seen(self, request):
+        return _reply(last_seen=self._client(request).last_seen(request.match_info["user_id"]))
 
     async def block(self, request):
         client, body = self._client(request), await self._body(request)

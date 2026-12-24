@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-24, bubbles, banners and backgrounds
+
+### Added
+- Card designs: `normal`, `christmas`, `newyear`, `valentines` and `ramadan`
+- `on_card_opened` hook and `card_opened` event in the API
+- `ask_card`: sends a card and waits for the answer
+- `generate_message` and `relay_message`: build any message from a short description or from its raw structure. What is wrong or missing gets fixed before sending. Also in the API
+- `bubble` in `send_message`: any of TikTok's bubble styles, expired ones too. `get_bubbles` lists them and `msg["bubble"]` has the one of a received message
+- `set_background`: put or remove the background of a chat
+- `send_banner`: a card with your own title, subtitle and pictures
+- `send_comment` and `send_pet_invite`
+- `last_seen`: the last time someone wrote, reacted, read or typed in a chat with the bot. It isn't TikTok's online status. Also in the API
+
+### Fixed
+- `send_music` always showed "0 videos"
+
 ## 2026-12-24, cards again
 
 ### Fixed

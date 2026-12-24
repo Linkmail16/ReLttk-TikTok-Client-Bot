@@ -1,3 +1,6 @@
+import struct
+
+
 def varint(v: int) -> bytes:
     v = int(v)
     if v < 0:
@@ -21,6 +24,10 @@ def f_bytes(field: int, v: bytes) -> bytes:
 
 def f_str(field: int, s: str) -> bytes:
     return f_bytes(field, s.encode())
+
+
+def f_double(field: int, v: float) -> bytes:
+    return varint((field << 3) | 1) + struct.pack("<d", v)
 
 
 def f_kv(field: int, k: str, v: str) -> bytes:

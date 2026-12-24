@@ -150,9 +150,9 @@ def test_poll_pet_and_greeting_cards():
 
     m = parse(body(ctype=1814, tail=f_bytes(20, f_bytes(15, f_bytes(2, f_str(1, "hello there"))))))
     assert (m["kind"], m["greeting_card_text"]) == ("card", "hello there")
-    sent = im.card_body(PRIVATE, SHORT, "enjoy", "Ann", "Botty", "cid")
+    sent = im.card_body(PRIVATE, SHORT, "enjoy", "Ann", "Botty", "christmas", "cid")
     m = parse(body(ctype=1814, tail=f_bytes(20, pb.parse(sent).bytes(13))))
-    assert [m[f"greeting_card_{k}"] for k in ("title", "text", "signature")] == ["Ann", "enjoy", "Botty"]
+    assert [m[f"greeting_card_{k}"] for k in ("title", "text", "signature", "design")] == ["Ann", "enjoy", "Botty", "christmas"]
 
 
 @pytest.mark.parametrize("sender,code,ms,expected", [
@@ -580,3 +580,97 @@ def test_video_searches(monkeypatch):
 def test_received_whispers():
     m = parse(body({"text": "psst"}, conv=GROUP, ext={"s:visible": "100,200"}), "100")
     assert (m["kind"], m["visible_to"], m["hidden_from"]) == ("text", ["100", "200"], [])
+
+
+builder = mod("core.builder")
+
+
+def generate(content):
+    fixes = []
+    kind, value, options = builder.read(content, fixes)
+    if kind == "raw":
+        return builder.repair(value, "100", fixes)
+    return builder.build(kind, value, options, "100", fixes)
+
+
+def fields(raw):
+    return sorted(pb.parse(raw).fields, key=str)
+
+
+def test_generated_messages_match_the_normal_ones():
+    quote = {"text": "q", "uid": "7", "server_id": 5}
+    for content, want in (
+            ({"card": "hi", "title": "Ann", "design": "newyear"}, im.card_body(PRIVATE, 9, "hi", "Ann", "", "newyear", "c")),
+            ({"text": "hi", "quote": quote}, im.text_body(PRIVATE, 9, "hi", "c", quote)),
+            ({"text": "hi @ann", "mentions": {"ann": "5"}}, im.text_body(PRIVATE, 9, "hi @ann", "c", None, None, {"ann": "5"})),
+            ({"gif": "https://a.b/c.webp", "width": 90}, im.gif_body(PRIVATE, 9, "https://a.b/c.webp", 90, 200, "c")),
+            ({"sticker": "sticker:CgNhYmM="}, im.sticker_body(PRIVATE, 9, "sticker:CgNhYmM=", "c"))):
+        made = generate(content)
+        assert not made["fixes"] and fields(builder.message_body(made, PRIVATE, 9, "c")) == fields(want)
+
+
+@pytest.mark.parametrize("content", [
+    {"card": "hi"}, {"crad": {"text": "hi"}}, {"type": "card", "proto": {"2": {"1": "hi"}}}, {"proto": {15: {2: "hi"}}},
+    {"type": 1, "scene": "other", "proto": {"15": {"2": {"1": "hi", "4": "1", "5": "Normal"}}}},
+])
+def test_badly_built_cards_are_fixed(content):
+    made = generate(content)
+    assert {**made, "fixes": []} == {**generate({"card": "hi"}), "fixes": []}
+    assert generate(made)["fixes"] == []
+
+
+def test_other_fixes():
+    poll = generate({"proto": {25: {3: "lunch?", 4: ["pizza", "sushi"]}}})
+    parsed = parse(body(ctype=1825, tail=pb.f_bytes(20, builder.encode(poll["proto"]))))["poll"]
+    assert (parsed["question"], [o["text"] for o in parsed["options"]]) == ("lunch?", ["pizza", "sushi"])
+    video = generate({"type": 810, "content": {"itemId": 71}})
+    assert (video["type"], video["content"]["aweType"], video["content"]["itemId"]) == (8, 810, "71")
+    assert generate({"content": '{"text": "hi"}'})["content"] == generate("hi")["content"]
+    gif = generate({"type": 502, "content": {"url": "https://a.b/c.webp"}})
+    assert gif["content"] == generate({"gif": "https://a.b/c.webp"})["content"]
+
+
+@pytest.mark.parametrize("content, reason", [
+    ({}, "dictionary"), ({"card": " "}, "needs a text"), ({"card": "a", "text": "b"}, "only one"), ({"foo": 1}, "unknown kind"),
+    ({"card": "a", "colour": "red"}, "unknown option"), ({"poll": "a", "options": ["b"]}, "two options"), ({"poll": "a"}, "in a list"),
+    ({"type": 2000}, "don't work"), ({"type": 1801}, "don't work"), ({"type": 40, "content": {"aweme_id": "1"}}, "comment_id"), ({"type": "foo"}, "unknown type"), ({"scene": "x"}, "needs a type"), ({"type": 22, "content": {"title": "a"}}, "music_id"),
+    ({"proto": {"a": 1}}, "must be numbers"), ({"content": "{"}, "valid JSON"), ({"type": 1814}, "field 15"), ({"gif": "http://a"}, "https"),
+    ({"proto": {15: {2: {1: "a", 4: "x"}}}}, "must be a number"),
+])
+def test_messages_that_cant_be_fixed(content, reason):
+    with pytest.raises(ValueError, match=reason):
+        generate(content)
+
+
+def test_proto_as_a_dictionary():
+    raw = f_varint(1, 5) + f_bytes(2, f_str(1, "a" * 32)) + f_bytes(2, f_str(1, "ñ")) + f_bytes(3, b"\xff\xfe") + f_str(4, "\nhello") + f_str(5, "")
+    made = builder.decode(raw)
+    assert made == {1: 5, 2: [{1: "a" * 32}, {1: "ñ"}], 3: b"\xff\xfe", 4: "\nhello", 5: ""} and builder.encode(made) == raw
+
+
+bubbles = mod("core.bubbles")
+
+
+def test_bubbles():
+    frog = 7610608236764336657
+    assert bubbles.bubble_id("Hungry frog") == bubbles.bubble_id("hungry_frog") == bubbles.bubble_id(str(frog)) == bubbles.bubble_id(frog) == frog
+    assert bubbles.bubble_id("Türkiye") == bubbles.bubble_id("turkiye") and bubbles.bubble_id("X-Men") and bubbles.bubble_id(5) == 5
+    with pytest.raises(ValueError, match="capybara"):
+        bubbles.bubble_id("capibara")
+    for bad in ("0", "", True, 1.5):
+        with pytest.raises(ValueError):
+            bubbles.bubble_id(bad)
+    known = {b["name"]: b for b in bubbles.bubble_list()}
+    assert known["mexico"]["expired"] and not known["hungry frog"]["expired"]
+    assert len({b["id"] for b in known.values()}) == len(known) and all(bubbles.bubble_id(name) == int(b["id"]) for name, b in known.items())
+    assert im.bubble_field(None) == b""
+    assert parse(body({"text": "hi"}, tail=f_bytes(26, f_bytes(7, f_varint(1, frog)))))["bubble"] == str(frog)
+    assert parse(body({"text": "hi"}))["bubble"] == ""
+
+
+def test_generated_comments_and_banners():
+    made = generate({"type": "comment", "content": {"aweType": 40, "aweme_id": "1", "comment_id": "2"}})
+    assert made["content"] == {"aweme_id": "1", "comment_id": "2"} and made["fixes"] == ["content.aweType: removed"]
+    for raw in (im.banner_body(PRIVATE, 9, "a", "b", ["x", "y", "z"], "1", "c"), im.pet_invite_body(PRIVATE, 9, "c")):
+        made = builder.repair(builder._describe(raw), "100", [])
+        assert not made["fixes"] and fields(builder.message_body(made, PRIVATE, 9, "c")) == fields(raw)
