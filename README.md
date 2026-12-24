@@ -132,6 +132,8 @@ async def on_message(bot, msg):
 | `on_streak(bot, streak)` | A streak grows, is about to end or is lost |
 | `on_streak_expiring(bot, streak)` | A streak nobody kept today has 3 h left, and again in the last hour |
 
+Everything `bot` can do is in the [list of functions](#bot-functions), each one with an example.
+
 ### Mentions
 
 ```python
@@ -386,126 +388,1017 @@ flowchart LR
 
 ## API reference
 
+### Bot functions
+
+Every function of `bot` with an example. They go inside a hook, where `bot` and `msg` come from, and these examples also use:
+
+```python
+conv_id = msg["conv_id"]      # the chat the message came from
+user_id = msg["sender_id"]    # who sent it
+```
+
+The ones that don't have `await` answer right away, without asking TikTok.
+
 <details>
-<summary><b>Bot methods</b></summary>
+<summary><b>Sending messages</b></summary>
 
 <br>
 
+The `send_` functions and `relay_message` return `server_id, client_id` once TikTok confirms the message, and raise `SendError` if it refuses it. In groups they also take `visible_to` or `hidden_from`, see [Whispers](#whispers).
+
+#### `send_message`
+
+Send a text. With `msg` it replies to that message; with a chat id it goes on its own.
+
 ```python
-# messages: returns the ids once TikTok confirms, raises SendError if it refuses
-server_id, client_id = await bot.send_message(text="hello!", msg=msg)    # replies to msg
-await bot.send_message(conv_id, "hello!")                                # without quoting
-await bot.send_video(conv_id, "7123456789")            # share a TikTok video or photo post
-await bot.send_video_url(conv_id, "https://vm.tiktok.com/...")   # the same, from its link
-await bot.send_profile(conv_id, "username")            # share a profile card
-await bot.send_photo(conv_id, "photo.jpg")             # a path or the bytes: JPEG, PNG, WebP or GIF
-await bot.send_video_file(conv_id, "clip.mp4")         # your own video
-await bot.send_gif(conv_id, "https://media.tenor.com/...webp")
-await bot.send_music(conv_id, "7016547803243022337")   # share a sound
-await bot.send_live(conv_id, "username")               # share someone's LIVE
-await bot.send_card(conv_id, "happy birthday!", title="Ann", signature="Botty", design="christmas")   # see Cards
-await bot.send_sticker(conv_id, msg)                    # a sticker the bot got, or its msg["sticker_card"] saved before
-await bot.send_comment(conv_id, "7123456789", comments[0]["id"])   # share a comment of a video, see get_comments
-await bot.send_banner(conv_id, "Bot menu", "type /menu")   # see Bubbles, banners and backgrounds
-await bot.send_pet_invite(conv_id)                      # invitation to raise a Streak Pet, one at a time per chat
-await bot.send_group_invite(conv_id, "https://tiktok.me/group/...")   # or a received msg["group_invite"]
-await bot.send_poll(conv_id, "lunch?", ["pizza", "sushi"], multiple=False, hours=24)   # only visual for now, see below
-await bot.relay_message(conv_id, {"card": "hi"})       # any message from its structure, see Build your own messages
-await bot.delete_message(msg=msg)                      # delete for me, anyone's message
-await bot.delete_message_everyone(conv_id, server_id)  # unsend the bot's own message, up to 24 h
+await bot.send_message(text="hello!", msg=msg)
+await bot.send_message(conv_id, "hello!")
+await bot.send_message(text="only you see this", msg=msg, whisper=True)
+await bot.send_message(conv_id, "ribbit", bubble="hungry frog")
+await bot.send_message(conv_id, "hi @Ann", mentions={"Ann": user_id})
+```
 
-await bot.pin_message(msg=msg)                         # unpin_message(msg=msg)
-pinned = await bot.get_pinned_messages(conv_id)
+#### `send_photo`
 
-# reactions, typing, read
-await bot.send_reaction(emoji="🔥", msg=msg)            # a list sends several, but the app only shows one per person
-await bot.remove_reaction(emoji="🔥", msg=msg)
-await bot.send_typing(conv_id)                         # lasts about 4 s
-await bot.mark_read(conv_id)
-seen = await bot.is_seen(bot.get_message(client_id))   # private chats
-readers = await bot.get_readers(bot.get_message(client_id))   # ids of who has read it, in groups too
+Send a photo, from a file or from its bytes. JPEG, PNG, WebP or GIF.
 
-# users and content
-user = await bot.get_user(msg["sender_id"])            # user["unique_id"], user["nick_name"]
-seen = bot.last_seen(user_id)                          # last time the bot saw them do something in a chat: time (ms), conv_id, action. None if never
-info = await bot.get_profile("username")               # info["user"], info["stats"]
-found = await bot.search_users("keyword")
-following = await bot.get_following()                  # follow_status 2 = friends
-detail = await bot.get_item("7123456789")              # video detail
-track = await bot.get_music("7123456789")              # music detail
-videos = await bot.get_user_videos("username", count=30)    # like itemStruct: id, desc, stats, video...
-found = await bot.search_videos("cats", count=12)       # also get_reposts("username"), get_hashtag_videos("cats"), get_sound_videos(id)
-text = await bot.get_subtitles("7123456789", "eng")    # what is said in the video, None if it has no subtitles
-text = await bot.translate("buenos días", to="en")     # with TikTok's translator
-blocked = await bot.blocked_me(user_id)                # whether they blocked the bot's account
-comments = await bot.get_comments("7123456789", count=20)   # id, text, likes, replies, time, uid, username, nickname
-live = await bot.is_live(msg["live_room_id"])
-await bot.block_user(user_id)                          # unblock_user(user_id)
+```python
+await bot.send_photo(conv_id, "photo.jpg")
 
-# conversations: name, unread, is_group, pinned, muted, starred, blocked, streak, last_message...
-convs = await bot.get_conversations()
-groups = await bot.get_groups()
-privates = await bot.get_private_chats()
-requests = await bot.get_requests()                    # accept_request(conv_id)
-unread = await bot.get_unread()                        # only chats with unread messages
-await bot.mark_all_read()                              # returns how many
-chat = await bot.get_conversation(conv_id)             # one chat, up to date
-conv_id = await bot.get_chat_with(user_id)             # private chat with someone
-conv_id = await bot.get_chat_by_username("username")   # the same, from their @
-await bot.delete_conversation(conv_id)                 # only on the bot's side
-group = await bot.get_group(conv_id)                   # + description, owner_uid, my_role, created_at, join_approval...
-members = await bot.get_group_members(conv_id)         # uid, role, me, username, nickname, group_nickname, avatar
-typing = bot.who_is_typing(conv_id)                    # user ids
-await bot.edit_group(conv_id, name="New name", description="About us")      # the bot must be an admin
-conv_id = await bot.create_group([user_id], "My group")                    # the bot is the owner
-failed = await bot.add_members(conv_id, [user_id])     # ids that couldn't be added
-failed = await bot.remove_members(conv_id, [user_id])
-await bot.set_admin(conv_id, user_id, True)            # only the owner can
-await bot.transfer_group(conv_id, user_id)             # give the group to someone else, can't be undone
-await bot.set_group_nickname(conv_id, "Botty")         # the bot's name in that group
-await bot.leave_group(conv_id)
-await bot.dissolve_group(conv_id)                      # closes it for everyone, can't be undone
-waiting = await bot.get_join_requests(conv_id)         # request_id, uid, time, invited_by
-await bot.answer_join_request(request_id, approve=True)
-await bot.set_join_approval(conv_id, True)             # whether new people need to be approved
-info = await bot.read_group_link("https://tiktok.me/group/...")            # conv_id, invite_id, name
-await bot.set_pinned(conv_id, True)
-await bot.set_muted(conv_id, True)
+file = await bot.download(msg)
+if file and msg["kind"] == "image":
+    await bot.send_photo(conv_id, file[0])
+```
 
-# streaks, the closest to being lost first
-for s in await bot.get_streaks():
-    print(s["conv_id"], s["days"], s["status"], s["seconds_left"])   # status: "lit" or "at_risk"
-streak = bot.get_streak(conv_id)                       # one chat, None if there isn't any
+#### `send_video_file`
 
-# history, newest first
-msgs = await bot.fetch_history(conv_id, count=20)
-page = await bot.fetch_history_page(conv_id, count=20)
-older = await bot.fetch_history_page(conv_id, cursor=page["next_cursor"])   # if page["has_more"]
-async for m in bot.iter_history(conv_id, limit=500):   # page after page, limit=0 for everything
-    print(m["text"])
+Send your own video.
 
-now = await bot.fetch_message(msg)                     # one message as it is now, None if it's gone
+```python
+await bot.send_video_file(conv_id, "clip.mp4")
+```
 
-# local cache
-cached = bot.get_message(msg["server_id"])
-recent = bot.get_messages(conv_id, limit=50)
+#### `send_gif`
 
-# downloads: stickers, photos, videos and photo posts
-result = await bot.download(msg)                       # or bot.download_item("7123456789")
-if result:
-    data, filename = result
-song = await bot.download_music("7016547803243022337")
-photo = await bot.download_avatar(conv_id)             # the group's or the other person's, or user_id="..."
+Send a GIF from its address, which must be https. The size is optional.
 
-# debugging the protobuf
-raw = await bot.fetch_history_raw(conv_id, count=20)
-parsed = bot._proto_to_dict(raw)
+```python
+await bot.send_gif(conv_id, "https://media.tenor.com/abc/cat.webp", width=220, height=180)
+```
+
+#### `send_sticker`
+
+Send again a sticker the bot has received. Save `sticker_card` to use it another day.
+
+```python
+if msg["kind"] == "sticker":
+    await bot.send_sticker(conv_id, msg)
+
+saved = msg["sticker_card"]
+if saved:
+    await bot.send_sticker(conv_id, saved)
+```
+
+#### `send_video`
+
+Share a TikTok video or photo post, from its id.
+
+```python
+videos = await bot.get_user_videos("tiktok", count=5)
+await bot.send_video(conv_id, videos[0]["id"])
+```
+
+#### `send_video_url`
+
+The same, from its link.
+
+```python
+await bot.send_video_url(conv_id, "https://www.tiktok.com/@tiktok/video/7123456789")
+```
+
+#### `send_profile`
+
+Share someone's profile.
+
+```python
+await bot.send_profile(conv_id, "tiktok")
+```
+
+#### `send_music`
+
+Share a sound.
+
+```python
+await bot.send_music(conv_id, "7016547803243022337")
+```
+
+#### `send_live`
+
+Share someone's LIVE. Raises `SendError` if they aren't live.
+
+```python
+try:
+    await bot.send_live(conv_id, "username")
+except Exception as e:
+    await bot.send_message(conv_id, f"couldn't share it: {e}")
+```
+
+#### `send_comment`
+
+Share a comment of a video.
+
+```python
+comments = await bot.get_comments("7123456789")
+await bot.send_comment(conv_id, "7123456789", comments[0]["id"])
+```
+
+#### `send_card`
+
+Send a greeting card. See [Cards](#cards).
+
+```python
+await bot.send_card(conv_id, "happy birthday!", title="Ann", signature="Botty", design="christmas")
+```
+
+#### `ask_card`
+
+Send a card and wait for the card they answer with. `None` if nobody does in time.
+
+```python
+answer = await bot.ask_card(conv_id, "What would you like?", design="newyear", sender_id=msg["sender_id"], timeout=120)
+if answer:
+    print(answer["greeting_card_text"])
+```
+
+#### `send_banner`
+
+Send a small card with a title and a subtitle, and three pictures if you want.
+
+```python
+await bot.send_banner(conv_id, "Bot menu", "type /menu to start")
+await bot.send_banner(conv_id, "Three videos", images=["7123456789", "@tiktok", "7123456780"])
+```
+
+#### `send_poll`
+
+Send a poll. It is only visual for now, see the note at the end.
+
+```python
+await bot.send_poll(conv_id, "lunch?", ["pizza", "sushi"], multiple=True, hours=2)
+```
+
+#### `send_pet_invite`
+
+Invite the chat to raise a Streak Pet. Only one can be waiting per chat.
+
+```python
+await bot.send_pet_invite(conv_id)
+```
+
+#### `send_group_invite`
+
+Send the invitation card of a group, from its link or from an invitation the bot got.
+
+```python
+await bot.send_group_invite(conv_id, "https://tiktok.me/group/abc")
+
+if msg["kind"] == "group_invite":
+    await bot.send_group_invite(conv_id, msg["group_invite"])
+```
+
+#### `generate_message`
+
+Prepare a message from a description, fixing what is wrong. See [Build your own messages](#build-your-own-messages).
+
+```python
+message = await bot.generate_message({"card": "hi", "design": "chrismas"})
+print(message["fixes"])    # ["design: chrismas changed to christmas"]
+```
+
+#### `relay_message`
+
+Send a message made with `generate_message`, or its description directly.
+
+```python
+message = await bot.generate_message({"card": "hi"})
+await bot.relay_message(conv_id, message)
+await bot.relay_message(conv_id, {"text": "hello!"})
+```
+
+#### `get_bubbles`
+
+The bubble styles the bot knows.
+
+```python
+for bubble in bot.get_bubbles():
+    print(bubble["name"], bubble["id"], bubble["expired"])
 ```
 
 > [!NOTE]
 > `send_poll` is only visual for now: the poll shows up in the chat, but votes don't count and opening the results gives an error. Polls made from the phone work normally, and `on_poll_vote` tells when someone votes in them.
 
 </details>
+
+<details>
+<summary><b>Reactions, reading and deleting</b></summary>
+
+<br>
+
+#### `send_reaction`
+
+React to a message.
+
+```python
+await bot.send_reaction(emoji="🔥", msg=msg)
+```
+
+#### `remove_reaction`
+
+Remove the bot's reaction.
+
+```python
+await bot.remove_reaction(emoji="🔥", msg=msg)
+```
+
+#### `send_typing`
+
+Show "typing..." for about 4 s, or stop it with `False`.
+
+```python
+await bot.send_typing(conv_id)
+await asyncio.sleep(2)
+await bot.send_message(conv_id, "done thinking")
+```
+
+#### `who_is_typing`
+
+The ids of who is typing in a chat right now.
+
+```python
+for uid in bot.who_is_typing(conv_id):
+    print(uid, "is typing")
+```
+
+#### `mark_read`
+
+Mark a chat as read.
+
+```python
+await bot.mark_read(conv_id)
+await bot.mark_read(msg=msg)
+```
+
+#### `is_seen`
+
+Whether the other person has read a message of the bot, in private chats.
+
+```python
+server_id, client_id = await bot.send_message(conv_id, "are you there?")
+await asyncio.sleep(30)
+if not await bot.is_seen(bot.get_message(client_id)):
+    await bot.send_message(conv_id, "hello?")
+```
+
+#### `get_readers`
+
+The ids of who has read a message, in groups too.
+
+```python
+readers = await bot.get_readers(msg)
+await bot.send_message(conv_id, f"{len(readers)} people have read it")
+```
+
+#### `get_read_index`
+
+How far the other person has read, as a position in the chat to compare with `msg["msg_id"]`.
+
+```python
+seen = await bot.get_read_index(conv_id) >= int(msg["msg_id"])
+```
+
+#### `delete_message`
+
+Delete a message only for the bot's account. It can be anyone's.
+
+```python
+await bot.delete_message(msg=msg)
+```
+
+#### `delete_message_everyone`
+
+Unsend a message of the bot, up to 24 h later.
+
+```python
+server_id, _ = await bot.send_message(conv_id, "this disappears in 5 s")
+await asyncio.sleep(5)
+await bot.delete_message_everyone(conv_id, server_id)
+```
+
+#### `pin_message`
+
+Pin a message in the chat.
+
+```python
+await bot.pin_message(msg=msg)
+```
+
+#### `unpin_message`
+
+Unpin it.
+
+```python
+await bot.unpin_message(msg=msg)
+```
+
+#### `get_pinned_messages`
+
+The pinned messages of a chat.
+
+```python
+for pinned in await bot.get_pinned_messages(conv_id):
+    print(pinned["sender_id"], pinned["text"])
+```
+
+#### `wait_for_message`
+
+Wait for the next message that matches. `None` if it doesn't arrive in time.
+
+```python
+await bot.send_message(text="how old are you?", msg=msg)
+answer = await bot.wait_for_message(conv_id, sender_id=msg["sender_id"], check=lambda m: m["text"].isdecimal(), timeout=30)
+await bot.send_message(conv_id, f"{answer['text']}, nice" if answer else "too slow")
+```
+
+</details>
+
+<details>
+<summary><b>Users</b></summary>
+
+<br>
+
+#### `get_user`
+
+A user from their id, `None` if it isn't found.
+
+```python
+user = await bot.get_user(msg["sender_id"])
+if user:
+    print(user["unique_id"], user["nick_name"], user["signature"])
+    print("follows the bot:", user["follower_status"] == 1)
+```
+
+#### `get_profile`
+
+A profile from its username, with its numbers.
+
+```python
+info = await bot.get_profile("tiktok")
+print(info["user"]["id"], info["user"]["nickname"])
+print(info["stats"]["followerCount"], info["stats"]["videoCount"])
+```
+
+#### `search_users`
+
+Search for users. `offset` continues from there.
+
+```python
+for user in await bot.search_users("cats"):
+    print(user["unique_id"], user["nickname"], user["follower_count"])
+```
+
+#### `get_following`
+
+Who the bot's account follows. `follow_status` is 2 for friends.
+
+```python
+friends = [u["unique_id"] for u in await bot.get_following(count=50) if u["follow_status"] == 2]
+```
+
+#### `last_seen`
+
+The last time the bot saw someone do something in a chat, `None` if it never has.
+
+```python
+seen = bot.last_seen(user_id)
+if seen:
+    minutes = int(time.time() - seen["time"] / 1000) // 60
+    print(f"{minutes} min ago, action: {seen['action']}")
+```
+
+#### `block_user`
+
+Block someone. `True` if it worked.
+
+```python
+await bot.block_user(user_id)
+```
+
+#### `unblock_user`
+
+Unblock them.
+
+```python
+await bot.unblock_user(user_id)
+```
+
+#### `blocked_me`
+
+Whether someone has blocked the bot's account.
+
+```python
+if await bot.blocked_me(user_id):
+    print("they blocked the bot")
+```
+
+</details>
+
+<details>
+<summary><b>Videos and sounds</b></summary>
+
+<br>
+
+Lists of videos have the same fields as in TikTok's web: `id`, `desc`, `createTime`, `stats`, `author`, `music`, `video`...
+
+#### `get_item`
+
+The details of a video, `None` if it isn't available.
+
+```python
+detail = await bot.get_item("7123456789")
+if detail:
+    video = detail["itemInfo"]["itemStruct"]
+    print(video["desc"], video["stats"]["playCount"], video["stats"]["diggCount"])
+```
+
+#### `get_user_videos`
+
+The videos of a profile.
+
+```python
+for video in await bot.get_user_videos("tiktok", count=10):
+    print(video["id"], video["desc"], video["stats"]["playCount"])
+```
+
+#### `get_reposts`
+
+What someone has reposted.
+
+```python
+reposts = await bot.get_reposts("username", count=10)
+```
+
+#### `search_videos`
+
+Search for videos.
+
+```python
+found = await bot.search_videos("funny cats", count=5)
+if found:
+    await bot.send_video(conv_id, found[0]["id"])
+```
+
+#### `get_hashtag_videos`
+
+Videos of a hashtag.
+
+```python
+videos = await bot.get_hashtag_videos("cats", count=10)
+```
+
+#### `get_sound_videos`
+
+Videos that use a sound.
+
+```python
+videos = await bot.get_sound_videos("7016547803243022337", count=10)
+```
+
+#### `get_music`
+
+The details of a sound.
+
+```python
+track = await bot.get_music("7016547803243022337")
+if track:
+    print(track["musicInfo"]["music"]["title"], track["musicInfo"]["stats"]["videoCount"])
+```
+
+#### `get_comments`
+
+The comments of a video: `id`, `text`, `likes`, `replies`, `time`, `uid`, `username` and `nickname`.
+
+```python
+comments = await bot.get_comments("7123456789", count=40)
+best = max(comments, key=lambda c: c["likes"], default=None)
+if best:
+    print(best["username"], best["text"])
+```
+
+#### `get_subtitles`
+
+What is said in a video, `None` if it has no subtitles.
+
+```python
+text = await bot.get_subtitles("7123456789")
+english = await bot.get_subtitles("7123456789", "eng")
+```
+
+#### `translate`
+
+Translate a text with TikTok's translator.
+
+```python
+text = await bot.translate("buenos días", to="en")
+```
+
+#### `is_live`
+
+Whether a LIVE is still on.
+
+```python
+if msg["kind"] == "live" and not await bot.is_live(msg["live_room_id"]):
+    await bot.send_message(text="that LIVE is over", msg=msg)
+```
+
+</details>
+
+<details>
+<summary><b>Chats</b></summary>
+
+<br>
+
+A chat has `conv_id`, `name`, `is_group`, `unread`, `member_count`, `pinned`, `muted`, `starred`, `blocked`, `background`, `streak`, `last_message`...
+
+#### `get_conversations`
+
+All the chats.
+
+```python
+for chat in await bot.get_conversations():
+    print(chat["conv_id"], chat["name"], chat["unread"])
+```
+
+#### `get_private_chats`
+
+Only the private ones.
+
+```python
+privates = await bot.get_private_chats()
+```
+
+#### `get_groups`
+
+Only the groups.
+
+```python
+names = [group["name"] for group in await bot.get_groups()]
+```
+
+#### `get_unread`
+
+Only the ones with unread messages.
+
+```python
+for chat in await bot.get_unread():
+    print(chat["name"], chat["unread"])
+```
+
+#### `mark_all_read`
+
+Mark every chat as read. Returns how many.
+
+```python
+print(await bot.mark_all_read(), "chats read")
+```
+
+#### `get_conversation`
+
+One chat, up to date.
+
+```python
+chat = await bot.get_conversation(conv_id)
+print(chat["name"], chat["muted"], chat["background"])
+```
+
+#### `get_chat_with`
+
+The private chat with someone, from their user id. It is created if there isn't one.
+
+```python
+private = await bot.get_chat_with(msg["sender_id"])
+await bot.send_message(private, "let's talk here")
+```
+
+#### `get_chat_by_username`
+
+The same, from their username.
+
+```python
+private = await bot.get_chat_by_username("username")
+await bot.send_message(private, "hi!")
+```
+
+#### `get_requests`
+
+The message requests that are waiting.
+
+```python
+for request in await bot.get_requests():
+    print(request["conv_id"], request["peer_uid"])
+```
+
+#### `accept_request`
+
+Accept one. `True` if it worked.
+
+```python
+for request in await bot.get_requests():
+    await bot.accept_request(request["conv_id"])
+```
+
+#### `set_pinned`
+
+Pin a chat to the top, or unpin it.
+
+```python
+await bot.set_pinned(conv_id, True)
+```
+
+#### `set_muted`
+
+Mute a chat, or unmute it.
+
+```python
+await bot.set_muted(conv_id, True)
+```
+
+#### `set_background`
+
+Change the background of a chat for everyone. `None` removes it.
+
+```python
+await bot.set_background(conv_id, "photo.jpg")
+await bot.set_background(conv_id, None)
+```
+
+#### `delete_conversation`
+
+Delete a chat, only on the bot's side.
+
+```python
+await bot.delete_conversation(conv_id)
+```
+
+</details>
+
+<details>
+<summary><b>Groups</b></summary>
+
+<br>
+
+The bot needs to be an admin for most of these, and the owner for some.
+
+#### `create_group`
+
+Create a group with the bot as its owner. Returns its id.
+
+```python
+group = await bot.create_group([user_id], "My group")
+await bot.send_message(group, "welcome!")
+```
+
+#### `get_group`
+
+A group with its members, `description`, `owner_uid`, `my_role`, `created_at`, `join_approval`....
+
+```python
+group = await bot.get_group(conv_id)
+print(group["name"], group["description"], len(group["members"]))
+```
+
+#### `get_group_members`
+
+Only the members: `uid`, `role`, `me`, `username`, `nickname`, `group_nickname` and `avatar`.
+
+```python
+admins = [m["nickname"] for m in await bot.get_group_members(conv_id) if m["role"] != "member"]
+```
+
+#### `get_group_name`
+
+Only its name.
+
+```python
+print(await bot.get_group_name(conv_id))
+```
+
+#### `is_admin`
+
+Whether someone is an admin or the owner. Without a user, whether the bot is.
+
+```python
+if await bot.is_admin(conv_id) and await bot.is_admin(conv_id, msg["sender_id"]):
+    print("both can manage the group")
+```
+
+#### `edit_group`
+
+Change the name, the description or both.
+
+```python
+await bot.edit_group(conv_id, name="New name", description="About us")
+```
+
+#### `add_members`
+
+Add people. Returns the ids that couldn't be added.
+
+```python
+failed = await bot.add_members(conv_id, [user_id])
+if failed:
+    print("couldn't add", failed)
+```
+
+#### `remove_members`
+
+Remove people. Returns the ids that couldn't be removed.
+
+```python
+failed = await bot.remove_members(conv_id, [user_id])
+```
+
+#### `set_admin`
+
+Make someone an admin, or take it away. Only the owner can.
+
+```python
+await bot.set_admin(conv_id, user_id, True)
+await bot.set_admin(conv_id, user_id, False)
+```
+
+#### `transfer_group`
+
+Give the group to someone else. It can't be undone.
+
+```python
+await bot.transfer_group(conv_id, user_id)
+```
+
+#### `set_group_nickname`
+
+The bot's name inside a group.
+
+```python
+await bot.set_group_nickname(conv_id, "Botty")
+```
+
+#### `set_join_approval`
+
+Whether new people need to be approved.
+
+```python
+await bot.set_join_approval(conv_id, True)
+```
+
+#### `get_join_requests`
+
+Who is waiting to join: `request_id`, `uid`, `time` and `invited_by`.
+
+```python
+for request in await bot.get_join_requests(conv_id):
+    print(request["request_id"], request["uid"])
+```
+
+#### `answer_join_request`
+
+Let someone in, or not.
+
+```python
+for request in await bot.get_join_requests(conv_id):
+    await bot.answer_join_request(request["request_id"], approve=True)
+```
+
+#### `read_group_link`
+
+What an invitation link says: `conv_id`, `invite_id` and `name`. It doesn't join.
+
+```python
+info = await bot.read_group_link("https://tiktok.me/group/abc")
+print(info["name"])
+```
+
+#### `leave_group`
+
+Leave a group.
+
+```python
+await bot.leave_group(conv_id)
+```
+
+#### `dissolve_group`
+
+Close a group for everyone. It can't be undone.
+
+```python
+await bot.dissolve_group(conv_id)
+```
+
+</details>
+
+<details>
+<summary><b>Streaks</b></summary>
+
+<br>
+
+#### `get_streaks`
+
+All the streaks, the closest to being lost first. `status` is `lit` or `at_risk`.
+
+```python
+for streak in await bot.get_streaks():
+    print(streak["conv_id"], streak["days"], streak["status"], streak["seconds_left"])
+```
+
+#### `get_streak`
+
+The one of a chat, `None` if there isn't any. Call `get_streaks` once before.
+
+```python
+await bot.get_streaks()
+streak = bot.get_streak(conv_id)
+if streak:
+    print(streak["days"], "days")
+```
+
+</details>
+
+<details>
+<summary><b>History and saved messages</b></summary>
+
+<br>
+
+#### `fetch_history`
+
+The last messages of a chat, newest first.
+
+```python
+for old in await bot.fetch_history(conv_id, count=20):
+    print(old["sender_id"], old["text"])
+```
+
+#### `fetch_history_page`
+
+The same, but it lets you go back page by page.
+
+```python
+page = await bot.fetch_history_page(conv_id, count=20)
+if page["has_more"]:
+    older = await bot.fetch_history_page(conv_id, count=20, cursor=page["next_cursor"])
+```
+
+#### `iter_history`
+
+Go through the history without handling pages. `limit=0` for everything.
+
+```python
+photos = 0
+async for old in bot.iter_history(conv_id, limit=200):
+    photos += old["kind"] == "image"
+```
+
+#### `fetch_message`
+
+A message as it is now, `None` if it's gone.
+
+```python
+now = await bot.fetch_message(msg)
+if now:
+    print(now["reactions"])
+```
+
+#### `get_message`
+
+A message the bot has already seen, from its id. It doesn't ask TikTok.
+
+```python
+original = bot.get_message(msg["quoted_msg_id"])
+if original:
+    print(original["text"])
+```
+
+#### `get_messages`
+
+The last messages the bot has saved, of one chat or of all.
+
+```python
+recent = bot.get_messages(conv_id, limit=50)
+```
+
+#### `fetch_history_raw`
+
+The history as TikTok sends it, to study the protobuf.
+
+```python
+raw = await bot.fetch_history_raw(conv_id, count=5)
+print(bot._proto_to_dict(raw))
+```
+
+</details>
+
+<details>
+<summary><b>Downloads</b></summary>
+
+<br>
+
+They return the bytes and a file name, or `None` if there is nothing to download.
+
+#### `download`
+
+The photo, sticker, video or post of a message.
+
+```python
+file = await bot.download(msg)
+if file:
+    data, name = file
+    with open(name, "wb") as f:
+        f.write(data)
+```
+
+#### `download_item`
+
+A video from its id. Photo posts with several photos come in a zip.
+
+```python
+file = await bot.download_item("7123456789")
+```
+
+#### `download_music`
+
+A sound.
+
+```python
+file = await bot.download_music("7016547803243022337")
+```
+
+#### `download_avatar`
+
+The photo of a group, or of the other person in a private chat.
+
+```python
+file = await bot.download_avatar(conv_id)
+file = await bot.download_avatar(user_id=user_id)
+```
+
+</details>
+
+<details>
+<summary><b>The bot itself</b></summary>
+
+<br>
+
+#### `status`
+
+Which account it is and whether it is connected.
+
+```python
+status = bot.status()
+print(status["session"], status["user_id"], status["connected"])
+```
+
+#### `add_listener`
+
+Get every event in one function, as the API does. It isn't `async`.
+
+```python
+def listener(event, data):
+    print(event, data)
+
+bot.add_listener(listener)
+```
+
+#### `remove_listener`
+
+Stop getting them.
+
+```python
+def listener(event, data):
+    print(event)
+    bot.remove_listener(listener)
+
+bot.add_listener(listener)
+```
+
+#### `close_session`
+
+Log out of TikTok and delete the saved session.
+
+```python
+await bot.close_session()
+```
+
+</details>
+
+### Data
 
 <details>
 <summary><b><code>msg</code> fields</b></summary>
