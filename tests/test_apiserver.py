@@ -161,3 +161,67 @@ def test_generated_token_is_kept(tmp_path, monkeypatch):
     assert len(token) > 30 and apiserver.load_token() == token
     monkeypatch.setenv("RELTTK_API_TOKEN", "mine")
     assert apiserver.load_token() == "mine"
+
+
+def test_booleans_and_ids_are_checked(bot):
+    calls = []
+
+    async def record(*args):
+        calls.append(args)
+    bot.set_admin = bot.answer_join_request = bot.transfer_group = record
+    bot._store_msg(messages.parse_message(body({"text": "hi"}), "100"))
+
+    async def scenario(server, c):
+        async def post(path, **data):
+            return (await c.post("/api/" + path, headers=AUTH, json=data)).status
+        assert await post("conversations/admin", conv_id="7", user_id="5", value="false") == 400
+        assert await post("conversations/admin", conv_id="7", user_id=-1) == 400
+        assert await post("conversations/transfer", conv_id="7", user_id="-1") == 400
+        assert await post("conversations/join-requests", request_id="-1") == 400
+        assert await post("messages/delete", id=str(SERVER_ID), everyone="false") == 400
+        assert not calls
+        assert await post("conversations/admin", conv_id="7", user_id=5, value=False) == 200
+    serve(bot, scenario)
+    assert calls == [("7", "5", False)]
+
+
+def test_half_emoji_doesnt_stop_the_events(bot):
+    async def scenario(server, c):
+        async with c.ws_connect("/api/events?token=secret&events=message") as ws:
+            await asyncio.sleep(0.05)
+            server.publish("me", "message", {"text": "cut \ud83d"})
+            server.publish("me", "message", {"text": "fine"})
+            assert [(await ws.receive_json(timeout=2))["data"]["text"] for _ in range(2)] == ["cut \ud83d", "fine"]
+    serve(bot, scenario)
+
+
+def test_stop_with_a_dashboard_open(bot):
+    import time
+
+    import aiohttp
+
+    async def go():
+        server = apiserver.ApiServer(Manager(bot), "secret")
+        await server.start("127.0.0.1", 0)
+        port = server._runner.addresses[0][1]
+        async with aiohttp.ClientSession() as s:
+            ws = await s.ws_connect(f"http://127.0.0.1:{port}/api/events?token=secret")
+            started = time.monotonic()
+            await server.stop()
+            assert time.monotonic() - started < 4
+            await ws.close()
+    asyncio.run(go())
+
+
+def test_missing_and_unreachable_items(bot):
+    async def missing(item_id):
+        return {"statusCode": 10204}
+
+    async def unreachable(music_id):
+        return None
+    bot.get_item, bot.get_music = missing, unreachable
+
+    async def scenario(server, c):
+        assert (await c.get("/api/items/1", headers=AUTH)).status == 404
+        assert (await c.get("/api/music/1", headers=AUTH)).status == 502
+    serve(bot, scenario)

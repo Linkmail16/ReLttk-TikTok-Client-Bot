@@ -49,7 +49,7 @@ def _clean(value):
 
 def _reply(status: int = 200, **data) -> web.Response:
     return web.json_response({"ok": status < 400, **_clean(data)}, status=status,
-                             dumps=lambda o: json.dumps(o, ensure_ascii=False, default=str))
+                             dumps=lambda o: json.dumps(o, default=str))
 
 
 class BadRequest(ValueError):
@@ -61,6 +61,7 @@ class ApiServer:
         self._manager = manager
         self._token = token
         self._queues: dict[asyncio.Queue, set[str]] = {}
+        self._sockets: set[web.WebSocketResponse] = set()
         self._loop = asyncio.get_running_loop()
         self._runner: web.AppRunner | None = None
 
@@ -103,7 +104,7 @@ class ApiServer:
         return app
 
     async def start(self, host: str, port: int):
-        self._runner = web.AppRunner(self.app(), access_log=None)
+        self._runner = web.AppRunner(self.app(), access_log=None, shutdown_timeout=5)
         await self._runner.setup()
         await web.TCPSite(self._runner, host, port).start()
         _log.sinks.append(self._on_log)
@@ -111,6 +112,7 @@ class ApiServer:
     async def stop(self):
         if self._on_log in _log.sinks:
             _log.sinks.remove(self._on_log)
+        await asyncio.gather(*(ws.close(code=1001) for ws in list(self._sockets)), return_exceptions=True)
         if self._runner:
             await self._runner.cleanup()
 
@@ -119,7 +121,7 @@ class ApiServer:
         given = header[7:] if header.startswith("Bearer ") else ""
         if not given and request.path == "/api/events":
             given = request.query.get("token", "")
-        return hmac.compare_digest(given.encode(), self._token.encode())
+        return hmac.compare_digest(given.encode("utf-8", "surrogateescape"), self._token.encode())
 
     @web.middleware
     async def _middleware(self, request: web.Request, handler):
@@ -158,7 +160,7 @@ class ApiServer:
     async def _body(request: web.Request, *required: str) -> dict:
         try:
             data = await request.json()
-        except ValueError:
+        except (ValueError, LookupError, RecursionError):
             data = None
         if not isinstance(data, dict):
             raise BadRequest("the body must be a JSON object")
@@ -168,9 +170,23 @@ class ApiServer:
         return data
 
     @staticmethod
+    def _flag(body: dict, key: str, default: bool = False) -> bool:
+        value = body.get(key, default)
+        if not isinstance(value, bool):
+            raise BadRequest(f"{key} must be true or false")
+        return value
+
+    @staticmethod
+    def _id(body: dict, key: str) -> str:
+        value = str(body[key])
+        if not value.isdecimal() or int(value) >= 2**64:
+            raise BadRequest(f"{key} must be an id")
+        return value
+
+    @staticmethod
     def _int(request: web.Request, key: str, default: int, top: int) -> int:
         value = request.query.get(key, str(default))
-        if not value.isdigit():
+        if not value.isdecimal():
             raise BadRequest(f"{key} must be a number")
         return min(int(value), top)
 
@@ -194,7 +210,7 @@ class ApiServer:
             if event not in wanted:
                 continue
             payload = payload or json.dumps({"event": event, "session": session, "data": _clean(data)},
-                                            ensure_ascii=False, default=str)
+                                            default=str)
             if not queue.full():
                 queue.put_nowait(payload)
 
@@ -205,18 +221,22 @@ class ApiServer:
         wanted = set(filter(None, request.query.get("events", "").split(","))) or set(_EVENTS)
         if wanted - set(_EVENTS):
             raise BadRequest(f"unknown events, use: {', '.join(_EVENTS)}")
-        ws = web.WebSocketResponse(heartbeat=30)
+        ws = web.WebSocketResponse(heartbeat=30, timeout=2)
         await ws.prepare(request)
         queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
         self._queues[queue] = wanted
+        self._sockets.add(ws)
         if "status" in wanted:
             for client in self._manager.clients.values():
                 queue.put_nowait(json.dumps({"event": "status", "session": client.status()["session"],
                                              "data": client.status()}))
 
         async def _writer():
-            while True:
-                await ws.send_str(await queue.get())
+            try:
+                while True:
+                    await ws.send_str(await queue.get())
+            except Exception:
+                await ws.close()
 
         writer = asyncio.create_task(_writer())
         try:
@@ -226,6 +246,7 @@ class ApiServer:
         finally:
             writer.cancel()
             self._queues.pop(queue, None)
+            self._sockets.discard(ws)
         return ws
 
     async def health(self, request):
@@ -268,13 +289,13 @@ class ApiServer:
 
     async def answer_join(self, request):
         client, body = self._client(request), await self._body(request, "request_id")
-        await client.answer_join_request(str(body["request_id"]), bool(body.get("value", True)))
+        await client.answer_join_request(self._id(body, "request_id"), self._flag(body, "value", True))
         return _reply()
 
     @staticmethod
     def _uids(body: dict, key: str) -> list[str]:
         uids = body.get(key) or []
-        if not isinstance(uids, list) or not all(str(u).isdigit() for u in uids):
+        if not isinstance(uids, list) or not all(str(u).isdecimal() for u in uids):
             raise BadRequest(f"{key} must be a list of user ids")
         return [str(u) for u in uids]
 
@@ -288,12 +309,17 @@ class ApiServer:
         if not add and not remove:
             raise BadRequest("add or remove is required")
         failed = await client.remove_members(str(body["conv_id"]), remove) if remove else []
-        failed += await client.add_members(str(body["conv_id"]), add) if add else []
+        try:
+            failed += await client.add_members(str(body["conv_id"]), add) if add else []
+        except (SendError, TikTokError, OSError) as e:
+            if not remove:
+                raise
+            return _reply(502, error=f"people were removed, but nobody was added: {e}", failed=failed + add)
         return _reply(failed=failed)
 
     async def admin(self, request):
         client, body = self._client(request), await self._body(request, "conv_id", "user_id")
-        await client.set_admin(str(body["conv_id"]), str(body["user_id"]), bool(body.get("value", True)))
+        await client.set_admin(str(body["conv_id"]), self._id(body, "user_id"), self._flag(body, "value", True))
         return _reply()
 
     async def close_chat(self, request):
@@ -304,7 +330,7 @@ class ApiServer:
 
     async def transfer(self, request):
         client, body = self._client(request), await self._body(request, "conv_id", "user_id")
-        await client.transfer_group(str(body["conv_id"]), str(body["user_id"]))
+        await client.transfer_group(str(body["conv_id"]), self._id(body, "user_id"))
         return _reply()
 
     async def nickname(self, request):
@@ -314,9 +340,7 @@ class ApiServer:
 
     async def open_chat(self, request):
         client, body = self._client(request), await self._body(request, "user_id")
-        if not str(body["user_id"]).isdigit():
-            raise BadRequest("user_id must be a user id")
-        return _reply(conv_id=await client.get_chat_with(str(body["user_id"])))
+        return _reply(conv_id=await client.get_chat_with(self._id(body, "user_id")))
 
     async def edit(self, request):
         client, body = self._client(request), await self._body(request, "conv_id")
@@ -329,7 +353,7 @@ class ApiServer:
 
     async def conversation_action(self, request):
         client, body = self._client(request), await self._body(request, "conv_id")
-        conv_id, action, on = str(body["conv_id"]), request.match_info["action"], bool(body.get("value", True))
+        conv_id, action, on = str(body["conv_id"]), request.match_info["action"], self._flag(body, "value", True)
         if action == "read":
             await client.mark_read(conv_id)
         elif action == "typing":
@@ -393,13 +417,13 @@ class ApiServer:
 
     async def react(self, request):
         client, body = self._client(request), await self._body(request, "id", "emoji")
-        fn = client.remove_reaction if body.get("remove") else client.send_reaction
+        fn = client.remove_reaction if self._flag(body, "remove") else client.send_reaction
         await fn(msg=self._cached(client, body["id"]), emoji=str(body["emoji"]))
         return _reply()
 
     async def delete(self, request):
         client, body = self._client(request), await self._body(request, "id")
-        fn = client.delete_message_everyone if body.get("everyone") else client.delete_message
+        fn = client.delete_message_everyone if self._flag(body, "everyone") else client.delete_message
         await fn(msg=self._cached(client, body["id"]))
         return _reply()
 
@@ -411,7 +435,7 @@ class ApiServer:
 
     async def block(self, request):
         client, body = self._client(request), await self._body(request)
-        fn = client.block_user if body.get("value", True) else client.unblock_user
+        fn = client.block_user if self._flag(body, "value", True) else client.unblock_user
         if not await fn(request.match_info["user_id"]):
             return _reply(502, error="TikTok didn't apply the change")
         return _reply()
@@ -421,12 +445,16 @@ class ApiServer:
 
     async def item(self, request):
         item = await self._client(request).get_item(request.match_info["item_id"])
-        if not item:
+        if item is None:
+            return _reply(502, error="couldn't ask TikTok for the video")
+        if not (item.get("itemInfo") or {}).get("itemStruct"):
             raise web.HTTPNotFound(reason="video not found")
         return _reply(item=item)
 
     async def music(self, request):
         music = await self._client(request).get_music(request.match_info["music_id"])
-        if not music:
+        if music is None:
+            return _reply(502, error="couldn't ask TikTok for the sound")
+        if not (music.get("musicInfo") or {}).get("music"):
             raise web.HTTPNotFound(reason="sound not found")
         return _reply(music=music)

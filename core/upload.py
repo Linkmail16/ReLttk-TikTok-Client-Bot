@@ -15,11 +15,18 @@ _IMAGE, _VIDEO = 1, 2
 
 
 def image_size(data: bytes) -> tuple[int, int]:
+    width, height = _image_size(data)
+    if not width or not height:
+        raise ValueError("the image is damaged")
+    return width, height
+
+
+def _image_size(data: bytes) -> tuple[int, int]:
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
     if data[:4] == b"GIF8":
         return int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
         if data[12:16] == b"VP8X":
             return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little")
         if data[12:16] == b"VP8L":
@@ -30,6 +37,9 @@ def image_size(data: bytes) -> tuple[int, int]:
     if data[:2] == b"\xff\xd8":
         pos = 2
         while pos + 9 < len(data) and data[pos] == 0xFF:
+            if data[pos + 1] == 0xFF:
+                pos += 1
+                continue
             marker, size = data[pos + 1], int.from_bytes(data[pos + 2:pos + 4], "big")
             if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
                 return int.from_bytes(data[pos + 7:pos + 9], "big"), int.from_bytes(data[pos + 5:pos + 7], "big")
@@ -83,7 +93,7 @@ def _store(host: str, store: dict, data: bytes):
     status, _, raw = http.request("POST", f"https://{host}/upload/v1/{store['StoreUri']}", {
         "Authorization": store["Auth"], "Content-CRC32": f"{zlib.crc32(data):08x}",
         "Content-Type":  "application/octet-stream",
-    }, data, timeout=120)
+    }, data, timeout=600)
     if status != 200 or b'"code":2000' not in raw.replace(b" ", b""):
         raise http.TikTokError(f"upload failed: HTTP {status}")
 

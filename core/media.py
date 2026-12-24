@@ -1,5 +1,4 @@
 import hashlib
-import urllib.parse
 
 from . import http
 
@@ -12,19 +11,13 @@ def decrypt(key_hex: str, data: bytes) -> bytes:
     return AES.new(key, AES.MODE_GCM, nonce=data[:12]).decrypt_and_verify(data[12:-16], data[-16:])
 
 
-def is_tiktok_url(url: str) -> bool:
-    parts = urllib.parse.urlsplit(url)
-    host = parts.hostname or ""
-    return parts.scheme == "https" and (host == "tiktok.com" or host.endswith(".tiktok.com"))
-
-
 def fetch_image(url: str, key_hex: str, own_uid: str, cookies: dict) -> bytes:
-    status, _, body = http.request("GET", url, {
+    status, _, body = http.download(url, {
         "Origin":         "https://www.tiktok.com",
         "Sec-Fetch-Site": "same-site",
         "X-User":         hashlib.md5(own_uid.encode()).hexdigest(),
         "mint-token":     "8a8a1162ec959995aa156772a5ce52b3",
-    }, cookies=cookies if is_tiktok_url(url) else None, timeout=30)
+    }, cookies)
     if status != 200:
         raise http.TikTokError(f"photo download: HTTP {status}")
     return decrypt(key_hex, body) if key_hex else body

@@ -35,12 +35,14 @@ def get_own_user_id(cookies: dict | None = None) -> str:
 
 def get_account(cookies: dict | None = None) -> dict:
     cookies = cookies or config.COOKIES
-    _, _, body = http.request(
+    status, _, body = http.request(
         "GET", f"{http.WEB}/passport/web/account/info/?aid=1459&app_name=tiktok_web", cookies=cookies)
     try:
         data = json.loads(body).get("data") or {}
     except ValueError:
         raise TikTokError("account/info: invalid response") from None
+    if not data.get("user_id_str") and (status == 429 or status >= 500):
+        raise TikTokError(f"account/info: HTTP {status}")
     if not data.get("user_id_str"):
         raise TikTokError(f"Login expired: {data.get('description') or 'no active session'}")
     return {"uid": data["user_id_str"], "sec_uid": data.get("sec_user_id", ""),
@@ -136,7 +138,11 @@ def check_live(room_ids: list[str]) -> dict[str, bool]:
     for i in range(0, len(ids), 20):
         url = "https://webcast.tiktok.com/webcast/room/check_alive/?aid=1988&room_ids=" + ",".join(ids[i:i + 20])
         _, _, body = http.request("GET", url, {"Sec-Fetch-Site": "same-site"})
-        for room in json.loads(body or b"{}").get("data") or []:
+        try:
+            rooms = json.loads(body or b"{}").get("data") or []
+        except (ValueError, AttributeError):
+            raise TikTokError("check_alive: invalid response") from None
+        for room in rooms:
             out[room.get("room_id_str") or str(room.get("room_id"))] = bool(room.get("alive"))
     return out
 

@@ -305,6 +305,8 @@ def text_body(conv_id: str, short_id: int, text: str, client_id: str,
 
 
 def _rich_mentions(text: str, mentions: dict) -> tuple[str, list[dict]]:
+    if not all(str(uid).isdecimal() for uid in mentions.values()):
+        raise ValueError("mentions must be {name: user id}")
     names = sorted(mentions, key=len, reverse=True)
     missing = [n for n in names if f"@{n}" not in text]
     if missing:

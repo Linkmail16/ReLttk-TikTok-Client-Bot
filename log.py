@@ -2,6 +2,8 @@ import os
 import sys
 
 _NO_COLOR = not sys.stdout.isatty() or os.environ.get("NO_COLOR")
+if os.name == "nt" and not _NO_COLOR:
+    os.system("")
 
 _R  = "" if _NO_COLOR else "\033[0m"
 _DIM = "" if _NO_COLOR else "\033[2m"

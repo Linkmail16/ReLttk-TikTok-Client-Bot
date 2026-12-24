@@ -1,5 +1,45 @@
 # Changelog
 
+## 2026-12-24, fixes
+
+### Added
+- `cancel` console command, to leave a login started with `add`
+- `send_photo` and `send_video_file` also take a `pathlib.Path`
+
+### Changed
+- Each account has its own message cache. Private chats saved by older versions are kept, groups are loaded again
+- `on_start` is cancelled when the connection drops, so a loop inside it doesn't pile up after every reconnection
+- Booleans in the API must be `true` or `false`: `"false"` as text used to count as yes
+- `python main.py browser` asks you to close the browser instead of closing it by force
+- Downloads only go to public https addresses, up to 200 MB, and are only cut when they stall
+
+### Fixed
+- A negative id sent to the API froze every account
+- Starting without network left the bot not knowing its own account, so plugins got its own messages
+- With several accounts, one could read the other's cached messages or fail to unsend its own
+- Scanning a QR with a different account mixed them up, and `close` could log out the wrong one
+- The QR login retried without pause when there was no network
+- A damaged session file stopped every account from starting
+- One message with an unexpected format broke the chat list and the history
+- Ordinary messages could pass for group events
+- A message request that couldn't be accepted was never tried again, and accepting one by hand left the chat half open
+- Messages of the same chat could reach plugins out of order while its request was being accepted
+- A locked message cache lost incoming messages
+- A plugin file that disappeared while reloading dropped the connection
+- A refused message could be blamed on another one sent at the same time
+- Expired photo and video links are asked for again, and photo posts use the mirrors
+- Half an emoji in a message stopped the API's events, and `stop` followed by `start` left the account off
+- Closing the bot took up to a minute with a dashboard connected
+- `streak_expiring` didn't reach API clients
+- The console took the 2FA code meant for the login
+- `nohup` closed the bot on Linux, and Ctrl+C waited for Enter
+- Cookies from other sites were imported and sent to TikTok. Files with a BOM or in UTF-16 work now
+- Firefox logins are found while Firefox is open
+
+### Security
+- Session files are written in one go and only your user can read them (Linux and macOS)
+- `cookies*.json` and `cookies*.txt` are ignored by git
+
 ## 2026-12-24
 
 ### Added

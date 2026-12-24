@@ -1,23 +1,28 @@
-import getpass
 import http.cookiejar
+import io
 import json
 import os
 import random
+import re
 import string
+import sys
 import threading
-import time
 
 try:
-    from . import log as _log
+    from . import console as _console, log as _log
 except ImportError:
+    import console as _console
     import log as _log
 
-_stop_event = threading.Event()
 import urllib.parse
 import urllib.request
 
 
 class _TwoFAFailed(Exception):
+    pass
+
+
+class _NoQR(Exception):
     pass
 
 
@@ -184,25 +189,35 @@ def _shorten_url(opener, index_url: str, did: str) -> str:
 
 
 def _print_qr(url: str):
+    shown = False
     try:
         import qrcode
         qr = qrcode.QRCode(border=1)
         qr.add_data(url)
         qr.make(fit=True)
-        qr.print_ascii(invert=True)
+        drawing = io.StringIO()
+        qr.print_ascii(out=drawing, invert=True)
+        drawing.getvalue().encode(sys.stdout.encoding or "ascii")
+        print(drawing.getvalue(), flush=True)
+        shown = sys.stdout.isatty()
     except ImportError:
         _log.warn("qrlogin", "install qrcode: pip install qrcode")
+    except UnicodeEncodeError:
+        _log.warn("qrlogin", "this output can't show the QR, turn the address into one")
+    if not shown:
         _log.info("qrlogin", f"URL: {url}")
 
 
 def _write_cookies(cookies: dict, username: str = "_temp", device_id: str = "") -> str:
     os.makedirs(_SESSION_DIR, exist_ok=True)
     path = os.path.join(_SESSION_DIR, f"{username}.json")
+    partial = os.path.join(_SESSION_DIR, f"{username}.{os.getpid()}.tmp")
     data = dict(cookies)
     if device_id:
         data["_meta"] = {"device_id": device_id}
-    with open(path, "w", encoding="utf-8") as f:
+    with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+    os.replace(partial, path)
     return path
 
 
@@ -211,10 +226,17 @@ def load_session(username: str) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as e:
+        _log.warn("qrlogin", f"couldn't read session/{username}.json: {e}")
+        return {}
+    if not isinstance(data, dict):
+        _log.warn("qrlogin", f"session/{username}.json is not a session, import it with: python main.py cookies <file>")
         return {}
     cookies = {k: v for k, v in data.items() if isinstance(v, str)}
-    device_id = (data.get("_meta") or {}).get("device_id", "")
+    meta = data.get("_meta")
+    device_id = meta.get("device_id", "") if isinstance(meta, dict) else ""
     if device_id:
         _import("core.http").register_device(cookies, device_id)
     return cookies
@@ -224,9 +246,20 @@ _SKIP_COOKIES = {"_ga", "_ga_GR6VLNH8D4", "__tea_cache_tokens_1988", "perf_feed_
                  "last_visited_page", "g_state", "tiktok_webapp_theme", "tiktok_webapp_theme_source"}
 
 
+def read_cookie_file(path: str) -> str:
+    with open(path, "rb") as f:
+        raw = f.read()
+    return raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+
+
+def _from_tiktok(cookie: dict) -> bool:
+    domain = str(cookie.get("domain") or "tiktok.com").lstrip(".").lower()
+    return domain == "tiktok.com" or domain.endswith(".tiktok.com")
+
+
 def parse_cookies(text: str) -> tuple[dict, str]:
     cookies: dict = {}
-    text = text.strip()
+    text = text.strip("\ufeff \t\r\n")
     try:
         data = json.loads(text)
     except ValueError:
@@ -234,10 +267,12 @@ def parse_cookies(text: str) -> tuple[dict, str]:
         data = dict(p.strip().split("=", 1) for p in line.split(";") if "=" in p)
     if isinstance(data, list):
         for c in data:
+            if not isinstance(c, dict) or not _from_tiktok(c) or not isinstance(c.get("value"), str):
+                continue
             name = c.get("name")
-            if name and c.get("value") and (name not in cookies or c.get("domain") == ".tiktok.com"):
+            if name and c["value"] and (name not in cookies or c.get("domain") == ".tiktok.com"):
                 cookies[name] = c["value"]
-    else:
+    elif isinstance(data, dict):
         cookies = {k: v for k, v in data.items() if isinstance(v, str) and v}
     if not cookies.get("sessionid"):
         raise ValueError("sessionid not found: log in to tiktok.com and export the cookies again")
@@ -250,14 +285,30 @@ def parse_cookies(text: str) -> tuple[dict, str]:
     return {k: v for k, v in cookies.items() if k not in _SKIP_COOKIES}, device_id
 
 
-def save_account(cookies: dict, device_id: str = "") -> str:
+def _forget_old_sessions(cookies: dict, username: str):
+    own_uid = _import("core.http").own_uid_from_cookies
+    uid = own_uid(cookies)
+    for other in list_sessions():
+        if uid and other != username and own_uid(load_session(other)) == uid:
+            try:
+                os.remove(os.path.join(_SESSION_DIR, f"{other}.json"))
+                _log.info("qrlogin", f"{other}.json was an older session of the same account, deleted")
+            except OSError as e:
+                _log.warn("qrlogin", f"couldn't delete {other}.json: {e}")
+
+
+def save_account(cookies: dict, device_id: str = "", check: bool = False) -> str:
     username = f"session_{cookies['sessionid'][:8]}"
     try:
         username = _import("core.api").get_account(cookies)["username"] or username
     except Exception as e:
+        if check and "Login expired" in str(e):
+            raise ValueError(f"these cookies don't work anymore: {e}") from None
         _log.warn("qrlogin", f"couldn't get username ({e}), using '{username}'")
+    username = re.sub(r"[^\w.-]", "_", username)
     _write_cookies(cookies, username, device_id)
     _log.ok("qrlogin", f"session saved: {username}.json")
+    _forget_old_sessions(cookies, username)
     return username
 
 
@@ -274,7 +325,8 @@ def _pkg_name() -> str:
     return os.path.basename(os.path.dirname(os.path.abspath(__file__)))
 
 
-def run(did: str | None = None) -> str | None:
+def run(did: str | None = None, stop: threading.Event | None = None, account: str = "") -> str | None:
+    stop = stop or threading.Event()
     if did is None:
         try:
             from importlib import import_module
@@ -287,12 +339,20 @@ def run(did: str | None = None) -> str | None:
         did = str(random.randint(7_000_000_000_000_000_000, 7_999_999_999_999_999_999))
         _log.info("qrlogin", f"DEVICE_ID: {did}")
 
-    _stop_event.clear()
-
-    while not _stop_event.is_set():
+    delay = 5
+    cookies = None
+    while not stop.is_set():
         try:
-            cookies = _try_login(did)
+            cookies = _try_login(did, stop, account)
+            delay = 5
+        except _NoQR:
+            _log.warn("qrlogin", f"couldn't get a QR from TikTok, trying again in {delay}s...")
+            stop.wait(delay)
+            delay = min(60, delay * 2)
+            continue
         except _TwoFAFailed:
+            if stop.is_set():
+                return None
             _log.error(
                 "qrlogin",
                 "2FA failed (wrong code or TikTok rate limit); "
@@ -301,10 +361,10 @@ def run(did: str | None = None) -> str | None:
             return None
         if cookies is not None:
             break
-        if not _stop_event.is_set():
+        if not stop.is_set():
             _log.info("qrlogin", "restarting...")
 
-    if _stop_event.is_set():
+    if stop.is_set() or not cookies:
         return None
 
     sessionid = cookies.get("sessionid", "")
@@ -348,7 +408,14 @@ def _parse_2fa(raw_headers) -> tuple[str, list[dict]]:
     return "", []
 
 
-def _choose_2fa(methods: list[dict]) -> dict:
+def _ask(prompt: str, stop: threading.Event | None) -> str:
+    answer = _console.ask(prompt, stop).strip()
+    if answer.lower() in ("stop", "cancel"):
+        raise _console.Cancelled("cancelled")
+    return answer
+
+
+def _choose_2fa(methods: list[dict], stop: threading.Event | None = None) -> dict:
     if len(methods) == 1:
         return methods[0]
     _log.info("qrlogin", "how do you want to verify it's you?")
@@ -356,12 +423,13 @@ def _choose_2fa(methods: list[dict]) -> dict:
         limited = " (limited by TikTok right now)" if m.get("is_rate_limited") else ""
         _log.info("qrlogin", f"  {i}. {_2FA_LABELS[m['type']]} {m.get('info') or ''}".rstrip() + limited)
     while True:
-        choice = input(f"[qrlogin] option (1-{len(methods)}): ").strip()
-        if choice.isdigit() and 1 <= int(choice) <= len(methods):
+        choice = _ask(f"[qrlogin] option (1-{len(methods)}): ", stop)
+        if choice.isdecimal() and 1 <= int(choice) <= len(methods):
             return methods[int(choice) - 1]
 
 
-def _handle_2fa(opener, jar, passport_ticket: str, did: str, methods: list[dict], ms_token: str) -> bool:
+def _handle_2fa(opener, jar, passport_ticket: str, did: str, methods: list[dict], ms_token: str,
+                stop: threading.Event | None = None) -> bool:
     lang = _LANG.split("-")[0]
     query = (
         f"verifyFp={_VERIFY_FP}"
@@ -417,9 +485,9 @@ def _handle_2fa(opener, jar, passport_ticket: str, did: str, methods: list[dict]
         return (r.get("data") or {}).get("description") or str(r)
 
     try:
-        method = _choose_2fa(methods)
+        method = _choose_2fa(methods, stop)
         if method["type"] == _2FA_PASSWORD:
-            password = getpass.getpass("[qrlogin] TikTok password (hidden): ")
+            password = _console.ask("[qrlogin] TikTok password (hidden): ", stop, hidden=True)
             r = _authenticate(5, f"&password={_mix(password)}") if password else {"message": "empty password"}
         else:
             while True:
@@ -428,7 +496,7 @@ def _handle_2fa(opener, jar, passport_ticket: str, did: str, methods: list[dict]
                     _log.error("qrlogin", f"2FA: error sending code: {_why(r)}")
                     return False
                 _log.ok("qrlogin", f"2FA: code sent to {method.get('info') or 'the registered email/phone'}")
-                code = input("[qrlogin] enter the verification code (or 'resend'): ").strip()
+                code = _ask("[qrlogin] enter the verification code (or 'resend', 'cancel'): ", stop)
                 if code.lower() != "resend":
                     break
             r = _authenticate(4, f"&code={_mix(code)}") if code else {"message": "empty code"}
@@ -442,7 +510,7 @@ def _handle_2fa(opener, jar, passport_ticket: str, did: str, methods: list[dict]
     return True
 
 
-def _try_login(did: str) -> dict | None:
+def _try_login(did: str, stop: threading.Event, account: str = "") -> dict | None:
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 
@@ -488,11 +556,12 @@ def _try_login(did: str) -> dict | None:
             break
         except Exception as e:
             _log.error("qrlogin", f"get_qrcode attempt {attempt + 1}/2 failed: {e}")
-            if attempt == 1:
-                return None
+            if attempt == 1 or stop.is_set():
+                raise _NoQR() from None
 
-    if data is None or data.get("message") != "success":
-        raise RuntimeError(f"get_qrcode failed: {data}")
+    if not isinstance(data, dict) or data.get("message") != "success" or not data.get("data"):
+        _log.error("qrlogin", f"get_qrcode failed: {data}")
+        raise _NoQR()
 
     token = data["data"]["token"]
     index_url = data["data"]["qrcode_index_url"]
@@ -505,7 +574,7 @@ def _try_login(did: str) -> dict | None:
         _log.warn("qrlogin", f"couldn't shorten URL ({e}), using original URL")
         short_url = index_url
 
-    _log.info("qrlogin", "scan this QR with TikTok:\n")
+    _log.info("qrlogin", f"scan this QR with TikTok{f' using the account {account}' if account else ''}:\n")
     _print_qr(short_url)
     print()
 
@@ -513,8 +582,9 @@ def _try_login(did: str) -> dict | None:
 
     status_shown = set()
     cookies = {}
+    errors = 0
     try:
-        while not _stop_event.is_set():
+        while not stop.is_set():
             query = f"{_base_params(did)}&token={urllib.parse.quote(token)}"
             if passport_ticket_for_poll:
                 query += f"&passport_ticket={urllib.parse.quote(passport_ticket_for_poll)}"
@@ -555,11 +625,9 @@ def _try_login(did: str) -> dict | None:
             except urllib.error.HTTPError as e:
                 raw_headers = e.headers
                 resp_body = e.read()
-            except KeyboardInterrupt:
-                raise
             except Exception as e:
                 _log.error("qrlogin", f"error in check_qrconnect: {e}")
-                time.sleep(2)
+                stop.wait(3)
                 continue
 
             for line in str(raw_headers).splitlines():
@@ -568,10 +636,14 @@ def _try_login(did: str) -> dict | None:
                     if part.startswith("msToken=") and len(part) > len("msToken="):
                         ms_token = part[len("msToken="):]
 
-            data = json.loads(resp_body)
+            try:
+                data = json.loads(resp_body)
+                d = dict(data.get("data") or {})
+            except (ValueError, TypeError, AttributeError):
+                data, d = {}, {"description": "TikTok's answer makes no sense"}
 
             if data.get("message") != "success":
-                err_code = data.get("data", {}).get("error_code", 0)
+                err_code = d.get("error_code", 0)
                 if err_code == 2135:
                     passport_ticket, methods = _parse_2fa(raw_headers)
                     if not passport_ticket or not methods:
@@ -579,16 +651,19 @@ def _try_login(did: str) -> dict | None:
                         raise _TwoFAFailed()
                     _log.warn("qrlogin", "2FA required (identity verification)")
                     passport_ticket_for_poll = passport_ticket
-                    _stop_event.wait(random.uniform(1, 2))
-                    if not _handle_2fa(opener, jar, passport_ticket, did, methods, ms_token):
+                    stop.wait(random.uniform(1, 2))
+                    if not _handle_2fa(opener, jar, passport_ticket, did, methods, ms_token, stop):
                         raise _TwoFAFailed()
                     ms_token = next((c.value for c in jar if c.name == "msToken"), ms_token)
                     continue
-                _log.error("qrlogin", f"{data.get('data', {}).get('description', data)}, retrying...")
-                _stop_event.wait(3)
+                errors += 1
+                _log.error("qrlogin", f"{d.get('description') or data}, retrying...")
+                stop.wait(3)
+                if errors >= 10:
+                    return None
                 continue
 
-            d = data["data"]
+            errors = 0
             status = d.get("status", "")
 
             if status not in status_shown:
@@ -614,9 +689,9 @@ def _try_login(did: str) -> dict | None:
                         cookies[c.name] = c.value
                 return cookies
 
-            _stop_event.wait(2)
+            stop.wait(2)
     except KeyboardInterrupt:
-        _stop_event.set()
+        stop.set()
         _log.warn("qrlogin", "cancelled.")
         return None
 

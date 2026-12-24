@@ -1,5 +1,7 @@
 def varint(v: int) -> bytes:
     v = int(v)
+    if v < 0:
+        raise ValueError(f"negative number: {v}")
     out = bytearray()
     while True:
         b = v & 0x7F

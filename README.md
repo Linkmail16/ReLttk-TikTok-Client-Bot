@@ -83,6 +83,8 @@ python main.py browser chrome
 python main.py browser firefox
 ```
 
+Close the browser first. Recent versions of Chrome don't let other programs read its cookies; if that happens, export them with an extension and use the first option.
+
 </details>
 
 <details>
@@ -93,6 +95,7 @@ python main.py browser firefox
 | Command | What it does |
 |---|---|
 | `add` | Log in with another account |
+| `cancel` | Leave the login started with `add` |
 | `list` | Show the accounts and their status |
 | `stop` | Stop the bot and keep the sessions |
 | `close [username]` | Log out of TikTok, delete the session file and stop that account |
@@ -114,7 +117,7 @@ async def on_message(bot, msg):
 
 | Hook | Called when |
 |---|---|
-| `on_start(bot)` | The bot has connected |
+| `on_start(bot)` | The bot has connected. It runs again after every reconnection, and the previous run is cancelled |
 | `on_message(bot, msg)` | A new message arrives |
 | `on_reaction(bot, rxn)` | A reaction is added or removed |
 | `on_delete(bot, deleted)` | Someone unsends a message. `deleted["message"]` is what it said, if it was cached |
@@ -429,6 +432,7 @@ parsed = bot._proto_to_dict(raw)
 ```
 ReLttk/
 ├── main.py               entry point, accounts and console commands
+├── console.py            what is typed in the terminal
 ├── client.py             WebSocket client, dispatch, cache, bot methods
 ├── apiserver.py          optional local HTTP + WebSocket API
 ├── qrlogin.py            QR login with 2FA, saved sessions
@@ -491,6 +495,23 @@ The biggest update so far: the messaging side was rewritten and the bot can do a
 | **Connection** | An error in one message dropped the connection, and TikTok's certificate wasn't verified. |
 | **Login** | A failed login was retried in a loop, which got accounts rate limited. |
 | **Privacy** | Error details and local file paths are no longer sent to the chat. |
+
+</details>
+
+<details>
+<summary><b>Fixes after the release</b></summary>
+
+<br>
+
+| Area | What changed |
+|---|---|
+| **Accounts** | Each one has its own message cache, and scanning a QR with a different account no longer mixes them up. |
+| **Startup** | The bot knows its own account without network, a damaged session file doesn't stop the others, and `nohup` works on Linux. |
+| **Plugins** | `on_start` is cancelled and started again on every reconnection, so its loops don't pile up. |
+| **Messages** | One with an unexpected format no longer breaks the chat list or the history. |
+| **Local API** | Wrong ids and booleans are refused, and closing the bot with a dashboard connected takes a moment instead of a minute. |
+| **Downloads** | Expired links are asked for again, and only public addresses are allowed. |
+| **Console** | `cancel` leaves a login, and 2FA codes are no longer taken as commands. |
 
 </details>
 
