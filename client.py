@@ -802,6 +802,13 @@ class LttkClient:
         return await self._send_content(
             conv_id, "<gif>", lambda sid, cid: im.gif_body(conv_id, sid, url, width, height, cid), wait)
 
+    async def send_card(self, conv_id: str, text: str, title: str = "", signature: str = "",
+                        *, wait: float = 5) -> tuple[int, str]:
+        if not text:
+            raise ValueError("the card needs a text")
+        return await self._send_content(
+            conv_id, f"<card {text!r}>", lambda sid, cid: im.card_body(conv_id, sid, text, title, signature, cid), wait)
+
     async def send_music(self, conv_id: str, music_id: str, *, wait: float = 5) -> tuple[int, str]:
         detail = await self._run(api.get_music_detail, music_id, self._cookies)
         music = (detail.get("musicInfo") or {}).get("music") or {}
@@ -857,6 +864,25 @@ class LttkClient:
         if known and not known.get("own"):
             raise ValueError("only the bot's own messages can be unsent")
         self._mark_recalled(*await self._remove_message(im.recall_message, msg, conv_id, msg_type))
+
+    async def _pin(self, cmd: int, msg: dict | None, conv_id: str, server_id: str):
+        conv_id = conv_id or (msg or {}).get("conv_id", "")
+        server_id = int(server_id or (msg or {}).get("server_id") or 0)
+        if not server_id:
+            raise ValueError("the message has no server id")
+        conv = await self._accepted_conv(conv_id, strict=True)
+        await self._ws_request(cmd, conv, im.pin_body(conv["short_id"], server_id))
+
+    async def pin_message(self, conv_id: str = "", server_id: str = "", *, msg: dict | None = None):
+        await self._pin(im.CMD_PIN, msg, conv_id, server_id)
+
+    async def unpin_message(self, conv_id: str = "", server_id: str = "", *, msg: dict | None = None):
+        await self._pin(im.CMD_UNPIN, msg, conv_id, server_id)
+
+    async def get_pinned_messages(self, conv_id: str) -> list[dict]:
+        conv = await self._conv(conv_id, strict=True)
+        blobs = await self._run(im.fetch_pins, conv["short_id"], self._cookies, conv["inbox"])
+        return [m for m in (messages.parse_message(b, self._own_user_id) for b in blobs) if m]
 
     async def send_typing(self, conv_id: str, typing: bool = True):
         now = time.monotonic()

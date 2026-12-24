@@ -677,6 +677,32 @@ def test_send_gif_and_music(online, monkeypatch):
         run(online.send_music(PRIVATE, "6"))
 
 
+def test_send_card(online):
+    run(online.send_card(PRIVATE, "enjoy", title="Ann", signature="Botty"))
+    sent = online.websocket.sent[-1].msg(8, 100)
+    assert (sent.int(6), sent.str(14)) == (1814, "greeting_card")
+    assert [sent.msg(13, 15, 2).str(n) for n in (1, 2, 3)] == ["Ann", "enjoy", "Botty"]
+    with pytest.raises(ValueError):
+        run(online.send_card(PRIVATE, ""))
+
+
+def test_pinned_messages(online, monkeypatch):
+    receive(online, push(body({"text": "hi"})))
+    asked = []
+
+    async def request(cmd, conv, inner, timeout=10):
+        asked.append((cmd, pb.parse(inner).int(1), pb.parse(inner).int(2)))
+    online._ws_request = request
+    msg = online.get_message(str(SERVER_ID))
+    run(online.pin_message(msg=msg))
+    run(online.unpin_message(PRIVATE, str(SERVER_ID)))
+    assert asked == [(im.CMD_PIN, SHORT, SERVER_ID), (im.CMD_UNPIN, SHORT, SERVER_ID)]
+    with pytest.raises(ValueError):
+        run(online.pin_message(PRIVATE))
+    monkeypatch.setattr(im, "fetch_pins", lambda short, ck, inbox: [body({"text": "hi"}), b"junk"])
+    assert [m["text"] for m in run(online.get_pinned_messages(PRIVATE))] == ["hi"]
+
+
 def account(uid):
     b = client_mod.LttkClient(managed=True)
     b._cookies, b._own_user_id = {"sessionid": "s" + uid, "multi_sids": uid + "%3As"}, uid

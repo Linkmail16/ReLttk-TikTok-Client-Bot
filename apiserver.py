@@ -95,6 +95,8 @@ class ApiServer:
             web.post("/api/messages/{kind:photo|video}", self.upload),
             web.post("/api/messages/react", self.react),
             web.post("/api/messages/delete", self.delete),
+            web.get("/api/messages/pinned", self.pinned),
+            web.post("/api/messages/pin", self.pin),
             web.get("/api/users/{user_id}", self.user),
             web.post("/api/users/{user_id}/block", self.block),
             web.get("/api/profiles/{username}", self.profile),
@@ -388,15 +390,18 @@ class ApiServer:
     async def send(self, request):
         client, body = self._client(request), await self._body(request, "conv_id")
         conv_id = str(body["conv_id"])
-        given = [k for k in ("text", "video_id", "profile", "live", "gif", "music") if body.get(k)]
+        given = [k for k in ("text", "video_id", "profile", "live", "gif", "music", "card") if body.get(k)]
         if len(given) != 1:
-            raise BadRequest("send exactly one of: text, video_id, profile, live, gif, music")
+            raise BadRequest("send exactly one of: text, video_id, profile, live, gif, music, card")
         if given == ["text"]:
             quoted = self._cached(client, body["reply_to"]) if body.get("reply_to") else None
             mentions = body.get("mentions")
             if mentions is not None and not isinstance(mentions, dict):
                 raise BadRequest("mentions must be an object: {name: user id}")
             sent = await client.send_message(conv_id, str(body["text"]), msg=quoted, mentions=mentions)
+        elif given == ["card"]:
+            sent = await client.send_card(conv_id, str(body["card"]), str(body.get("title") or ""),
+                                          str(body.get("signature") or ""))
         else:
             kind = given[0]
             method = {"video_id": client.send_video, "profile": client.send_profile, "live": client.send_live,
@@ -425,6 +430,15 @@ class ApiServer:
         client, body = self._client(request), await self._body(request, "id")
         fn = client.delete_message_everyone if self._flag(body, "everyone") else client.delete_message
         await fn(msg=self._cached(client, body["id"]))
+        return _reply()
+
+    async def pinned(self, request):
+        return _reply(messages=await self._client(request).get_pinned_messages(self._query(request, "conv_id")))
+
+    async def pin(self, request):
+        client, body = self._client(request), await self._body(request, "conv_id", "id")
+        fn = client.pin_message if self._flag(body, "value", True) else client.unpin_message
+        await fn(str(body["conv_id"]), self._id(body, "id"))
         return _reply()
 
     async def user(self, request):

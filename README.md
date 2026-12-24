@@ -243,10 +243,12 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `GET /api/messages` | Local cache: `conv_id`, `limit` |
 | `GET /api/messages/history` | `conv_id`, `count`, `cursor` (use `next_cursor` to go back) |
 | `GET /api/messages/download` | `id` |
-| `POST /api/messages/send` | `conv_id` and one of `text`, `video_id`, `profile`, `live` (username), `gif` (address), `music` (id); `reply_to` and `mentions` (`{name: user id}`) with `text` |
+| `POST /api/messages/send` | `conv_id` and one of `text`, `video_id`, `profile`, `live` (username), `gif` (address), `music` (id), `card` (text, with `title` and `signature`); `reply_to` and `mentions` (`{name: user id}`) with `text` |
 | `POST /api/messages/photo` · `/video` | `conv_id` in the query and the file as the body |
 | `POST /api/messages/react` | `id`, `emoji`, `remove` |
 | `POST /api/messages/delete` | `id`, `everyone` |
+| `GET /api/messages/pinned` | `conv_id` |
+| `POST /api/messages/pin` | `conv_id`, `id`, `value` (`false` to unpin) |
 | `GET /api/users/{user_id}` | |
 | `POST /api/users/{user_id}/block` | `value` (`false` to unblock) |
 | `GET /api/profiles/{username}` · `/api/items/{id}` · `/api/music/{id}` | |
@@ -288,8 +290,12 @@ await bot.send_video_file(conv_id, "clip.mp4")         # your own video
 await bot.send_gif(conv_id, "https://media.tenor.com/...webp")
 await bot.send_music(conv_id, "7016547803243022337")   # share a sound
 await bot.send_live(conv_id, "username")               # share someone's LIVE
+await bot.send_card(conv_id, "happy birthday!", title="Ann", signature="Botty")   # greeting card
 await bot.delete_message(msg=msg)                      # delete for me, anyone's message
 await bot.delete_message_everyone(conv_id, server_id)  # unsend the bot's own message, up to 24 h
+
+await bot.pin_message(msg=msg)                         # unpin_message(msg=msg)
+pinned = await bot.get_pinned_messages(conv_id)
 
 # reactions, typing, read
 await bot.send_reaction(emoji="🔥", msg=msg)
@@ -385,6 +391,7 @@ parsed = bot._proto_to_dict(raw)
 | `video_url`, `video_duration` | Video recorded or sent from the gallery, and seconds. Live messages get the link a bit later: `bot.download(msg)` looks for it |
 | `sticker_url`, `sticker_id` | Sticker or GIF |
 | `group_invite` | `{"invite_id", "conv_id", "name", "member_count", "avatar", "inviter"}` |
+| `greeting_card_text`, `greeting_card_title`, `greeting_card_signature` | Greeting card |
 | `voice_duration` | Voice note length. TikTok doesn't give the audio to the web client |
 | `call_status`, `call_duration` | `ended`, `missed`, `cancelled` or `interrupted`, and seconds |
 | `poll` | `{"id", "question", "options", "ends_at"}` |
@@ -475,6 +482,7 @@ The biggest update so far: the messaging side was rewritten and the bot can do a
 | **Local API** | `python main.py --api` opens an HTTP + WebSocket API protected by a token ([#3](https://github.com/Linkmail16/ReLttk-TikTok-Client-Bot/issues/3), thanks [@SeremTitus](https://github.com/SeremTitus)). |
 | **Groups** | Create them, add and remove people, choose admins, rename, answer join requests, and `on_group_event` for everything that happens inside. |
 | **Media** | Send photos and videos from your disk, GIFs, sounds, profiles and LIVEs. Download the photos and videos people send. |
+| **Cards and pins** | Send greeting cards, pin and unpin messages and list the pinned ones. |
 | **Streaks** | Days, time left and a warning before one is lost, plus the `/streak` command. |
 | **Chats** | Mentions, pin, mute, message requests, mark as read, seen status and who is typing. |
 | **Unsend that works** | `delete_message_everyone` really unsends and `delete_message` removes it on your side. |

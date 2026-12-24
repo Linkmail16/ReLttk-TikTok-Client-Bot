@@ -225,3 +225,26 @@ def test_missing_and_unreachable_items(bot):
         assert (await c.get("/api/items/1", headers=AUTH)).status == 404
         assert (await c.get("/api/music/1", headers=AUTH)).status == 502
     serve(bot, scenario)
+
+
+def test_cards_and_pins(bot):
+    calls = []
+
+    def record(name, result=None):
+        async def call(*args):
+            calls.append((name, *args))
+            return result
+        return call
+    bot.send_card, bot.pin_message = record("card", (5, "cid")), record("pin")
+    bot.unpin_message, bot.get_pinned_messages = record("unpin"), record("list", [{"text": "hi"}])
+
+    async def scenario(server, c):
+        r = await c.post("/api/messages/send", headers=AUTH, json={"conv_id": "7", "card": "enjoy", "title": "Ann"})
+        assert (await r.json())["server_id"] == "5"
+        for extra in ({}, {"value": False}):
+            assert (await c.post("/api/messages/pin", headers=AUTH, json={"conv_id": "7", "id": "9", **extra})).status == 200
+        assert (await c.post("/api/messages/pin", headers=AUTH, json={"conv_id": "7", "id": "x"})).status == 400
+        r = await c.get("/api/messages/pinned?conv_id=7", headers=AUTH)
+        assert (await r.json())["messages"] == [{"text": "hi"}]
+    serve(bot, scenario)
+    assert calls == [("card", "7", "enjoy", "Ann", ""), ("pin", "7", "9"), ("unpin", "7", "9"), ("list", "7")]

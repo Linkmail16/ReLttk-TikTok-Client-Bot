@@ -21,6 +21,7 @@ CMD_CONV_INFO, CMD_SETTING, CMD_READ_INDEX, CMD_MARK_READ = 610, 921, 2000, 2002
 CMD_MESSAGE, CMD_DELETE_CHAT, CMD_GROUP_DISSOLVE = 2200, 603, 614
 CMD_GROUP_CREATE, CMD_GROUP_ADD, CMD_GROUP_REMOVE, CMD_GROUP_LEAVE = 609, 650, 651, 652
 CMD_GROUP_ROLE, CMD_GROUP_INFO, CMD_JOIN_ANSWER, CMD_JOIN_LIST = 655, 902, 2025, 2027
+CMD_PIN, CMD_UNPIN, CMD_PINS = 2203, 2204, 2205
 
 _seq = itertools.count(10001)
 
@@ -253,6 +254,14 @@ def fetch_message(conv_id: str, short_id: int, server_id: int, index: int, cooki
     return r.bytes(1)
 
 
+def fetch_pins(short_id: int, cookies: dict, inbox: int = 0) -> list[bytes]:
+    return im_post("/v1/message/get_pins", CMD_PINS, f_varint(1, short_id), cookies, inbox).all(1)
+
+
+def pin_body(short_id: int, server_id: int) -> bytes:
+    return f_varint(1, short_id) + f_varint(2, server_id)
+
+
 def _target(conv_id: str, short_id: int) -> bytes:
     return f_str(1, conv_id) + f_varint(2, short_id) + f_varint(3, conv_type_of(conv_id))
 
@@ -394,6 +403,13 @@ def gif_body(conv_id: str, short_id: int, url: str, width: int, height: int, cli
         "package_id": 0, "reference_scene": 0, "sticker_id": "",
         "url": {"data_size": 0, "height": 0, "width": 0, "url_list": [url]},
     }, 5, client_id) + f_kv(5, "a:src", "tenor")
+
+
+def card_body(conv_id: str, short_id: int, text: str, title: str, signature: str, client_id: str) -> bytes:
+    lines = ((1, "You sent a greeting card"), (2, "sent a greeting card"), (3, "[card]"), (7, "sent a greeting card"))
+    card = (f_bytes(2, f_str(1, title) + f_str(2, text) + f_str(3, signature) + f_varint(4, 1) + f_str(5, "normal")) +
+            f_bytes(101, b"".join(f_bytes(n, f_str(1, t)) for n, t in lines)) + f_bytes(200, f_bytes(1, f_str(1, ""))))
+    return _send_body(conv_id, short_id, "", 1814, client_id) + f_bytes(13, f_bytes(15, card)) + f_str(14, "greeting_card")
 
 
 def music_body(conv_id: str, short_id: int, music: dict, client_id: str) -> bytes:
