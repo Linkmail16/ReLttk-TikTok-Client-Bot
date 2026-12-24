@@ -511,3 +511,40 @@ def test_limits_are_not_an_expired_login(monkeypatch):
         monkeypatch.setattr(http, "request", lambda *a, **k: (status, {}, b'{"data": {"description": "x"}}'))
         with pytest.raises(http.TikTokError, match=expected):
             api.get_account({"sessionid": "s"})
+
+
+def test_videos_and_comments_by_pages(monkeypatch):
+    api, asked = mod("core.api"), []
+
+    def signed_get(path, extra, cookies, referer=""):
+        cursor = extra.get("cursor", 0)
+        asked.append((path, cursor))
+        if path == "/api/user/detail/":
+            return {"userInfo": {"user": {"secUid": "s"}}}
+        if path == "/api/post/item_list/":
+            return {"itemList": [{"id": f"{cursor}a"}, {"id": f"{cursor}b"}], "cursor": str(cursor + 1), "hasMore": cursor < 1}
+        return {"comments": [{"cid": 1, "text": "hi", "digg_count": 2, "user": None}], "cursor": 0, "has_more": 1}
+    monkeypatch.setattr(http, "signed_get", signed_get)
+    assert [v["id"] for v in api.get_user_videos("@ann", {}, 3)] == ["0a", "0b", "1a"]
+    assert [v["id"] for v in api.get_user_videos("ann", {}, 99)] == ["0a", "0b", "1a", "1b"]
+    comment = api.get_comments("5", {})
+    assert [(c["id"], c["text"], c["likes"], c["username"]) for c in comment] == [("1", "hi", 2, "")]
+    monkeypatch.setattr(http, "signed_get", lambda *a: {"status_code": 5, "status_msg": "no"})
+    with pytest.raises(http.TikTokError):
+        api.get_comments("5", {})
+
+
+def test_video_links(monkeypatch):
+    api, visited = mod("core.api"), []
+    hops = {"https://vm.tiktok.com/a/": "https://www.tiktok.com/@ann/video/123?x=1", "https://vm.tiktok.com/evil/": "https://evil.com/video/1"}
+
+    def redirect(url):
+        visited.append(url)
+        return hops.get(url, "")
+    monkeypatch.setattr(http, "redirect_of", redirect)
+    assert api.item_id_of("https://vm.tiktok.com/a/") == "123"
+    assert api.item_id_of("https://www.tiktok.com/@ann/photo/456") == "456"
+    for bad in ("https://vm.tiktok.com/evil/", "https://evil.com/video/1", "http://www.tiktok.com/@a/video/1", "hello"):
+        with pytest.raises(http.TikTokError):
+            api.item_id_of(bad)
+    assert not [u for u in visited if "evil.com" in u]

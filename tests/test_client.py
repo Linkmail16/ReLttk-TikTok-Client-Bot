@@ -955,6 +955,63 @@ def test_photo_posts_use_the_mirrors(online, monkeypatch):
     assert run(online.download(sticker))[1] == "a_b__c.awebp"
 
 
+def test_wait_for_message(online):
+    async def go():
+        waits = [asyncio.create_task(online.wait_for_message(PRIVATE, sender_id=200, timeout=1)),
+                 asyncio.create_task(online.wait_for_message(check=lambda m: m["text"] == "two", timeout=1)),
+                 asyncio.create_task(online.wait_for_message(GROUP, timeout=0.2)),
+                 asyncio.create_task(online.wait_for_message(check=lambda m: m["nothing"], timeout=1))]
+        await asyncio.sleep(0)
+        for i, text in enumerate(("one", "two"), 1):
+            online._handle_frame(push(body({"text": text}, server_id=i)))
+        online._handle_frame(push(body({"text": "mine"}, sender=100, server_id=3)))
+        return await asyncio.gather(*waits, return_exceptions=True)
+    first, second, nobody, broken = run(go())
+    assert (first["text"], second["text"], nobody) == ("one", "two", None) and isinstance(broken, KeyError)
+    assert online._waiting == []
+
+
+def test_iter_history(online, monkeypatch):
+    pages = {0: ([5, 4], 40, True), 40: ([3, 2], 20, True), 20: ([1], 20, True)}
+
+    def history(conv, short, ck, inbox, count, cursor):
+        ids, following, more = pages[cursor]
+        return [body({"text": str(i)}, server_id=i) for i in ids], following, more
+    monkeypatch.setattr(im, "fetch_history", history)
+    online._convs[PRIVATE] = {"conv_id": PRIVATE, "short_id": SHORT, "inbox": 0, "last_index": 1, "badge": 0}
+
+    async def read(limit):
+        return [m["text"] async for m in online.iter_history(PRIVATE, limit)]
+    assert run(read(0)) == ["5", "4", "3", "2", "1"] and run(read(3)) == ["5", "4", "3"]
+    assert online.get_messages() == []
+
+
+def test_unread_chats(online, monkeypatch):
+    base = {"short_id": SHORT, "inbox": 0, "badge": 3, "is_request": False}
+    monkeypatch.setattr(api, "get_conversations", lambda *a, **k: [
+        {**base, "conv_id": PRIVATE, "unread": 2, "last_index": 9}, {**base, "conv_id": "0:1:100:300", "unread": 1, "last_index": 0},
+        {**base, "conv_id": "0:1:100:400", "unread": 0, "last_index": 9}])
+    assert [c["conv_id"] for c in run(online.get_unread())] == [PRIVATE, "0:1:100:300"]
+    assert run(online.mark_all_read()) == 1 and len(online.websocket.sent) == 1
+
+
+def test_is_admin(online):
+    async def group(conv_id):
+        return {"members": [{"uid": "1", "role": "owner"}, {"uid": "2", "role": "admin"}, {"uid": "100", "role": "member"}]}
+    online.get_conversation = group
+    assert [run(online.is_admin(GROUP, u)) for u in ("1", 2, "", "9")] == [True, True, False, False]
+    with pytest.raises(ValueError):
+        run(online.is_admin(PRIVATE, "1"))
+
+
+def test_download_music(online, monkeypatch):
+    monkeypatch.setattr(mod("core.http"), "download", lambda *a, **k: (200, {}, b"\0\0\0\x20ftypM4A "))
+    monkeypatch.setattr(api, "get_music_detail", lambda *a: {"musicInfo": {"music": {"playUrl": "https://x"}}})
+    assert run(online.download_music("5"))[1] == "5.m4a"
+    monkeypatch.setattr(api, "get_music_detail", lambda *a: {})
+    assert run(online.download_music("5")) is None
+
+
 def test_download_avatar(online, monkeypatch):
     http, asked = mod("core.http"), []
 

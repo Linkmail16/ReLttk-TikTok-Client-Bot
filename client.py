@@ -78,6 +78,7 @@ class LttkClient:
         self._streaks_loaded = False
         self._streak_alerts: set[tuple] = set()
         self._listeners: list = []
+        self._waiting: list[tuple] = []
         self._tasks: set[asyncio.Task] = set()
         self._init_msg_db()
 
@@ -356,6 +357,20 @@ class LttkClient:
     async def get_private_chats(self) -> list[dict]:
         return [c for c in await self.get_conversations() if not c["is_group"]]
 
+    async def get_unread(self) -> list[dict]:
+        return [c for c in await self.get_conversations() if c["unread"]]
+
+    async def mark_all_read(self) -> int:
+        done = 0
+        for c in await self.get_unread():
+            try:
+                await self.mark_read(c["conv_id"])
+                done += 1
+            except ValueError as e:
+                _log.warn("lttk", f"couldn't mark {c['conv_id']} as read: {e}")
+            await asyncio.sleep(0.3)
+        return done
+
     async def get_requests(self) -> list[dict]:
         convs = await self._run(api.get_conversations, self._cookies,
                                 own_user_id=self._own_user_id, requests=True)
@@ -406,6 +421,9 @@ class LttkClient:
             conv_id = conv["conv_id"]
         return conv_id
 
+    async def get_chat_by_username(self, username: str) -> str:
+        return await self.get_chat_with((await self.get_profile(username))["user"]["id"])
+
     async def delete_conversation(self, conv_id: str):
         conv = await self._conv(conv_id, strict=True)
         await self._ws_request(im.CMD_DELETE_CHAT, conv, im.delete_chat_body(
@@ -421,6 +439,13 @@ class LttkClient:
 
     async def get_group_members(self, conv_id: str) -> list[dict]:
         return (await self.get_group(conv_id))["members"]
+
+    async def is_admin(self, conv_id: str, user_id: str = "") -> bool:
+        if im.conv_type_of(conv_id) != 2:
+            raise ValueError(f"not a group: {conv_id}")
+        user_id = str(user_id or self._own_user_id)
+        members = (await self.get_conversation(conv_id))["members"]
+        return any(m["uid"] == user_id and m["role"] in ("owner", "admin") for m in members)
 
     async def _group_conv(self, conv_id: str) -> dict:
         if im.conv_type_of(conv_id) != 2:
@@ -599,13 +624,30 @@ class LttkClient:
         return await self.get_read_index(msg["conv_id"]) >= index
 
     async def fetch_history_page(self, conv_id: str, count: int = 20, cursor: int = 0) -> dict:
+        page = await self._history_page(conv_id, count, cursor)
+        if page["messages"]:
+            self._store_msg(*page["messages"])
+        return page
+
+    async def iter_history(self, conv_id: str, limit: int = 500):
+        cursor = sent = 0
+        while True:
+            page = await self._history_page(conv_id, 50, cursor)
+            for msg in page["messages"]:
+                yield msg
+                sent += 1
+                if limit and sent >= limit:
+                    return
+            if not page["has_more"] or page["next_cursor"] in (0, cursor):
+                return
+            cursor = page["next_cursor"]
+
+    async def _history_page(self, conv_id: str, count: int, cursor: int) -> dict:
         conv = await self._conv(conv_id)
         blobs, next_cursor, more = await self._run(
             im.fetch_history, conv_id, conv["short_id"], self._cookies, conv["inbox"], count, cursor)
         msgs = [m for m in (messages.parse_message(b, self._own_user_id) for b in blobs)
                 if m and m["kind"] not in ("hidden", "command")]
-        if msgs:
-            self._store_msg(*msgs)
         return {"messages": msgs, "next_cursor": next_cursor, "has_more": more}
 
     async def fetch_message(self, msg: dict) -> dict | None:
@@ -672,6 +714,12 @@ class LttkClient:
         except Exception as e:
             _log.error("lttk", f"error getting sound {music_id}: {e}")
         return None
+
+    async def get_user_videos(self, username: str, count: int = 30) -> list[dict]:
+        return await self._run(api.get_user_videos, username, self._cookies, count)
+
+    async def get_comments(self, item_id: str, count: int = 20) -> list[dict]:
+        return await self._run(api.get_comments, item_id, self._cookies, count)
 
     async def is_live(self, room_id: str) -> bool:
         return (await self._run(api.check_live, [room_id])).get(str(room_id), False)
@@ -774,6 +822,9 @@ class LttkClient:
             raise SendError(f"video not available: {item_id}")
         return await self._send_content(
             conv_id, f"<video {item_id}>", lambda sid, cid: im.video_body(conv_id, sid, detail, cid), wait)
+
+    async def send_video_url(self, conv_id: str, url: str, *, wait: float = 5) -> tuple[int, str]:
+        return await self.send_video(conv_id, await self._run(api.item_id_of, url), wait=wait)
 
     async def send_profile(self, conv_id: str, username: str, *, wait: float = 5) -> tuple[int, str]:
         user = (await self.get_profile(username))["user"]
@@ -974,6 +1025,14 @@ class LttkClient:
                                    self._own_user_id, self._cookies)
             return data, f"{msg['server_id']}.{media.image_extension(data)}"
         return None
+
+    async def download_music(self, music_id: str) -> tuple[bytes, str] | None:
+        detail = await self._run(api.get_music_detail, music_id, self._cookies)
+        url = ((detail.get("musicInfo") or {}).get("music") or {}).get("playUrl")
+        if not url:
+            return None
+        data = await self._get_file(url, self._cookies)
+        return data, f"{re.sub(r'[^A-Za-z0-9._-]', '_', str(music_id))}.{media.audio_extension(data)}"
 
     async def download_avatar(self, conv_id: str = "", *, user_id: str = "") -> tuple[bytes, str] | None:
         if not conv_id and not user_id:
@@ -1297,9 +1356,36 @@ class LttkClient:
             if config.AUTO_ACCEPT_REQUESTS and not msg["is_group"]:
                 await self._accept_sender(conv_id)
             self._emit("message", msg)
+            self._answer(msg)
         if msg["kind"] == "call":
             self._spawn(self._dispatch_call(msg))
         await self._call_plugins("on_message", msg)
+
+    def _answer(self, msg: dict):
+        if msg["kind"] in ("group_event", "system"):
+            return
+        for wanted, future in list(self._waiting):
+            try:
+                if not future.done() and wanted(msg):
+                    future.set_result(msg)
+            except Exception as e:
+                if not future.done():
+                    future.set_exception(e)
+
+    async def wait_for_message(self, conv_id: str = "", *, sender_id: str = "", check=None,
+                               timeout: float | None = 60) -> dict | None:
+        def wanted(msg):
+            return ((not conv_id or msg["conv_id"] == conv_id) and
+                    (not sender_id or msg["sender_id"] == str(sender_id)) and (not check or check(msg)))
+        future = asyncio.get_running_loop().create_future()
+        entry = wanted, future
+        self._waiting.append(entry)
+        try:
+            return await asyncio.wait_for(future, timeout)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self._waiting.remove(entry)
 
     async def _dispatch_call(self, msg: dict):
         self._emit("call", msg)

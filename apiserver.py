@@ -88,6 +88,7 @@ class ApiServer:
             web.post("/api/conversations/nickname", self.nickname),
             web.post("/api/conversations/open", self.open_chat),
             web.post("/api/conversations/{action:accept|pin|mute|read|typing}", self.conversation_action),
+            web.post("/api/conversations/read-all", self.read_all),
             web.get("/api/streaks", self.streaks),
             web.get("/api/messages", self.messages),
             web.get("/api/messages/history", self.history),
@@ -102,8 +103,11 @@ class ApiServer:
             web.get("/api/users/{user_id}/avatar", self.avatar),
             web.post("/api/users/{user_id}/block", self.block),
             web.get("/api/profiles/{username}", self.profile),
+            web.get("/api/profiles/{username}/videos", self.user_videos),
             web.get("/api/items/{item_id}", self.item),
+            web.get("/api/items/{item_id}/comments", self.comments),
             web.get("/api/music/{music_id}", self.music),
+            web.get("/api/music/{music_id}/download", self.music_file),
         ])
         return app
 
@@ -275,7 +279,7 @@ class ApiServer:
         client = self._client(request)
         kind = request.query.get("type", "all")
         getters = {"all": client.get_conversations, "private": client.get_private_chats,
-                   "groups": client.get_groups, "requests": client.get_requests}
+                   "groups": client.get_groups, "requests": client.get_requests, "unread": client.get_unread}
         if kind not in getters:
             raise BadRequest(f"type must be one of: {', '.join(getters)}")
         return _reply(conversations=await getters[kind]())
@@ -343,7 +347,11 @@ class ApiServer:
         return _reply()
 
     async def open_chat(self, request):
-        client, body = self._client(request), await self._body(request, "user_id")
+        client, body = self._client(request), await self._body(request)
+        if body.get("username") and not body.get("user_id"):
+            return _reply(conv_id=await client.get_chat_by_username(str(body["username"])))
+        if body.get("user_id") in (None, ""):
+            raise BadRequest("user_id or username is required")
         return _reply(conv_id=await client.get_chat_with(self._id(body, "user_id")))
 
     async def edit(self, request):
@@ -403,9 +411,9 @@ class ApiServer:
     async def send(self, request):
         client, body = self._client(request), await self._body(request, "conv_id")
         conv_id = str(body["conv_id"])
-        given = [k for k in ("text", "video_id", "profile", "live", "gif", "music", "card", "poll") if body.get(k)]
+        given = [k for k in ("text", "video_id", "video_url", "profile", "live", "gif", "music", "card", "poll") if body.get(k)]
         if len(given) != 1:
-            raise BadRequest("send exactly one of: text, video_id, profile, live, gif, music, card, poll")
+            raise BadRequest("send exactly one of: text, video_id, video_url, profile, live, gif, music, card, poll")
         if given == ["text"]:
             quoted = self._cached(client, body["reply_to"]) if body.get("reply_to") else None
             mentions = body.get("mentions")
@@ -423,8 +431,8 @@ class ApiServer:
                                           multiple=self._flag(body, "multiple"), hours=hours)
         else:
             kind = given[0]
-            method = {"video_id": client.send_video, "profile": client.send_profile, "live": client.send_live,
-                      "gif": client.send_gif, "music": client.send_music}[kind]
+            method = {"video_id": client.send_video, "video_url": client.send_video_url, "profile": client.send_profile,
+                      "live": client.send_live, "gif": client.send_gif, "music": client.send_music}[kind]
             sent = await method(conv_id, str(body[kind]))
         return self._sent(sent)
 
@@ -450,6 +458,23 @@ class ApiServer:
         fn = client.delete_message_everyone if self._flag(body, "everyone") else client.delete_message
         await fn(msg=self._cached(client, body["id"]))
         return _reply()
+
+    async def read_all(self, request):
+        return _reply(done=await self._client(request).mark_all_read())
+
+    async def user_videos(self, request):
+        return _reply(videos=await self._client(request).get_user_videos(
+            request.match_info["username"], self._int(request, "count", 30, 200)))
+
+    async def comments(self, request):
+        return _reply(comments=await self._client(request).get_comments(
+            request.match_info["item_id"], self._int(request, "count", 20, 200)))
+
+    async def music_file(self, request):
+        result = await self._client(request).download_music(request.match_info["music_id"])
+        if not result:
+            raise web.HTTPNotFound(reason="sound not found")
+        return self._file(*result)
 
     async def pinned(self, request):
         return _reply(messages=await self._client(request).get_pinned_messages(self._query(request, "conv_id")))
