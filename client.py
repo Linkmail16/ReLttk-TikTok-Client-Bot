@@ -74,6 +74,7 @@ class LttkClient:
         self._typing_sent: dict[str, float] = {}
         self._last_pin: tuple = ()
         self._votes: dict[tuple[str, str], int] = {}
+        self._seen: dict[str, None] = {}
         self._streaks: dict[str, dict] = {}
         self._streaks_loaded = False
         self._streak_alerts: set[tuple] = set()
@@ -642,6 +643,14 @@ class LttkClient:
                 return
             cursor = page["next_cursor"]
 
+    async def get_readers(self, msg: dict) -> list[str]:
+        index = int(msg.get("msg_id") or 0)
+        if not index:
+            raise ValueError("the message has no position in the chat yet")
+        conv = await self._conv(msg["conv_id"], strict=True)
+        indexes = await self._run(im.read_indexes, msg["conv_id"], conv["short_id"], self._cookies, conv["inbox"])
+        return [uid for uid, read in indexes.items() if read >= index and uid not in (self._own_user_id, msg["sender_id"])]
+
     async def _history_page(self, conv_id: str, count: int, cursor: int) -> dict:
         conv = await self._conv(conv_id)
         blobs, next_cursor, more = await self._run(
@@ -718,6 +727,33 @@ class LttkClient:
     async def get_user_videos(self, username: str, count: int = 30) -> list[dict]:
         return await self._run(api.get_user_videos, username, self._cookies, count)
 
+    async def search_videos(self, keyword: str, count: int = 12) -> list[dict]:
+        return await self._run(api.search_videos, keyword, self._cookies, count)
+
+    async def get_reposts(self, username: str, count: int = 30) -> list[dict]:
+        return await self._run(api.get_reposts, username, self._cookies, count)
+
+    async def get_hashtag_videos(self, name: str, count: int = 30) -> list[dict]:
+        return await self._run(api.get_hashtag_videos, name, self._cookies, count)
+
+    async def get_sound_videos(self, music_id: str, count: int = 30) -> list[dict]:
+        return await self._run(api.get_sound_videos, music_id, self._cookies, count)
+
+    async def translate(self, text: str, to: str = "en") -> str:
+        return await self._run(api.translate, text, to, self._cookies)
+
+    async def get_subtitles(self, item_id: str, language: str = "") -> str | None:
+        found = await self._run(api.get_subtitles, item_id, self._cookies)
+        found = [s for s in found if s["language"].lower().startswith(language.lower())]
+        if not found:
+            return None
+        best = min(found, key=lambda s: s["translated"])
+        return media.subtitle_text((await self._get_file(best["url"], self._cookies)).decode("utf-8", "replace"))
+
+    async def blocked_me(self, user_id: str) -> bool:
+        profiles = await self._run(api.get_user_profiles, [str(user_id)], self._cookies)
+        return bool(profiles and (profiles[0].get("block_info") or {}).get("blocked_by"))
+
     async def get_comments(self, item_id: str, count: int = 20) -> list[dict]:
         return await self._run(api.get_comments, item_id, self._cookies, count)
 
@@ -754,7 +790,20 @@ class LttkClient:
             raise im.ImError(f"TikTok refused it: {reason if reason and not reason.isdigit() else resp.int(3)}")
         return resp.msg(6, cmd)
 
-    async def _send_content(self, conv_id: str, label: str, build, wait: float) -> tuple[int, str]:
+    def _audience(self, conv_id: str, visible_to: list | None = None, hidden_from: list | None = None) -> bytes:
+        if visible_to is None and hidden_from is None:
+            return b""
+        visible, hidden = ([str(u) for u in users or []] for users in (visible_to, hidden_from))
+        if im.conv_type_of(conv_id) != 2:
+            raise ValueError("visible_to and hidden_from only work in groups")
+        if bool(visible) == bool(hidden):
+            raise ValueError("give a list of users in visible_to or in hidden_from, not both")
+        if visible:
+            visible = list(dict.fromkeys([*visible, self._own_user_id]))
+        return im.visibility(visible, [u for u in hidden if u != self._own_user_id])
+
+    async def _send_content(self, conv_id: str, label: str, build, wait: float, **who) -> tuple[int, str]:
+        audience = self._audience(conv_id, **who)
         conv = await self._conv(conv_id)
         client_id = str(uuid.uuid4())
         seq = im.next_seq()
@@ -767,7 +816,7 @@ class LttkClient:
         while len(self._sent_echo) > _CACHE_LIMIT:
             self._sent_echo.pop(next(iter(self._sent_echo)))
         try:
-            await self._send_frame(im.CMD_SEND, conv["inbox"], build(conv["short_id"], client_id), seq=seq)
+            await self._send_frame(im.CMD_SEND, conv["inbox"], build(conv["short_id"], client_id) + audience, seq=seq)
             _log.info("send", f"[{conv_id}] {label}")
             self._typing_sent.pop(conv_id, None)
             if wait <= 0:
@@ -799,14 +848,14 @@ class LttkClient:
     async def send_message(self, conv_id: str = "", text: str = "", short_id: int = 0,
                            quote: dict | None = None, *, msg: dict | None = None,
                            awe_type: int | None = None, mentions: dict | None = None,
-                           wait: float = 5) -> tuple[int, str]:
+                           wait: float = 5, **who) -> tuple[int, str]:
         if msg is not None:
             conv_id = conv_id or msg["conv_id"]
             if quote is None and msg.get("server_id"):
                 quote = self._quote_of(msg)
         return await self._send_content(
             conv_id, repr(text),
-            lambda sid, cid: im.text_body(conv_id, short_id if short_id > 2 else sid, text, cid, quote, awe_type, mentions), wait)
+            lambda sid, cid: im.text_body(conv_id, short_id if short_id > 2 else sid, text, cid, quote, awe_type, mentions), wait, **who)
 
     @staticmethod
     def _quote_of(msg: dict) -> dict:
@@ -816,20 +865,20 @@ class LttkClient:
             "content": msg.get("content", ""), "content_type": msg.get("content_type", 7),
         }
 
-    async def send_video(self, conv_id: str, item_id: str, short_id: int = 0, *, wait: float = 5) -> tuple[int, str]:
+    async def send_video(self, conv_id: str, item_id: str, short_id: int = 0, *, wait: float = 5, **who) -> tuple[int, str]:
         detail = await self._run(api.get_item_detail, item_id, self._cookies)
         if not detail.get("itemInfo", {}).get("itemStruct"):
             raise SendError(f"video not available: {item_id}")
         return await self._send_content(
-            conv_id, f"<video {item_id}>", lambda sid, cid: im.video_body(conv_id, sid, detail, cid), wait)
+            conv_id, f"<video {item_id}>", lambda sid, cid: im.video_body(conv_id, sid, detail, cid), wait, **who)
 
-    async def send_video_url(self, conv_id: str, url: str, *, wait: float = 5) -> tuple[int, str]:
-        return await self.send_video(conv_id, await self._run(api.item_id_of, url), wait=wait)
+    async def send_video_url(self, conv_id: str, url: str, *, wait: float = 5, **who) -> tuple[int, str]:
+        return await self.send_video(conv_id, await self._run(api.item_id_of, url), wait=wait, **who)
 
-    async def send_profile(self, conv_id: str, username: str, *, wait: float = 5) -> tuple[int, str]:
+    async def send_profile(self, conv_id: str, username: str, *, wait: float = 5, **who) -> tuple[int, str]:
         user = (await self.get_profile(username))["user"]
         return await self._send_content(
-            conv_id, f"<profile @{user['uniqueId']}>", lambda sid, cid: im.profile_body(conv_id, sid, user, cid), wait)
+            conv_id, f"<profile @{user['uniqueId']}>", lambda sid, cid: im.profile_body(conv_id, sid, user, cid), wait, **who)
 
     @classmethod
     async def _file_bytes(cls, source: bytes | str | os.PathLike) -> bytes:
@@ -837,32 +886,53 @@ class LttkClient:
             return await cls._run(pathlib.Path(source).read_bytes)
         return bytes(source)
 
-    async def send_photo(self, conv_id: str, photo: bytes | str | os.PathLike, *, wait: float = 10) -> tuple[int, str]:
+    async def send_photo(self, conv_id: str, photo: bytes | str | os.PathLike, *, wait: float = 10, **who) -> tuple[int, str]:
         uploaded = await self._run(upload.upload_photo, await self._file_bytes(photo), self._cookies)
         return await self._send_content(
-            conv_id, "<photo>", lambda sid, cid: upload.photo_body(conv_id, sid, uploaded, cid), wait)
+            conv_id, "<photo>", lambda sid, cid: upload.photo_body(conv_id, sid, uploaded, cid), wait, **who)
 
-    async def send_video_file(self, conv_id: str, video: bytes | str | os.PathLike, *, wait: float = 15) -> tuple[int, str]:
+    async def send_video_file(self, conv_id: str, video: bytes | str | os.PathLike, *, wait: float = 15, **who) -> tuple[int, str]:
         uploaded = await self._run(upload.upload_video, await self._file_bytes(video), self._cookies)
         return await self._send_content(
-            conv_id, "<video>", lambda sid, cid: upload.video_body(conv_id, sid, uploaded, cid), wait)
+            conv_id, "<video>", lambda sid, cid: upload.video_body(conv_id, sid, uploaded, cid), wait, **who)
 
     async def send_gif(self, conv_id: str, url: str, width: int = 200, height: int = 200,
-                       *, wait: float = 5) -> tuple[int, str]:
+                       *, wait: float = 5, **who) -> tuple[int, str]:
         if not url.startswith("https://"):
             raise ValueError("the GIF needs an https address")
         return await self._send_content(
-            conv_id, "<gif>", lambda sid, cid: im.gif_body(conv_id, sid, url, width, height, cid), wait)
+            conv_id, "<gif>", lambda sid, cid: im.gif_body(conv_id, sid, url, width, height, cid), wait, **who)
 
     async def send_card(self, conv_id: str, text: str, title: str = "", signature: str = "",
-                        *, wait: float = 5) -> tuple[int, str]:
+                        *, wait: float = 5, **who) -> tuple[int, str]:
         if not text:
             raise ValueError("the card needs a text")
         return await self._send_content(
-            conv_id, f"<card {text!r}>", lambda sid, cid: im.card_body(conv_id, sid, text, title, signature, cid), wait)
+            conv_id, f"<card {text!r}>", lambda sid, cid: im.card_body(conv_id, sid, text, title, signature, cid), wait, **who)
+
+    async def send_sticker(self, conv_id: str, sticker: dict | str, *, wait: float = 5, **who) -> tuple[int, str]:
+        card = sticker.get("sticker_card", "") if isinstance(sticker, dict) else sticker
+        if ":" not in card:
+            raise ValueError("give a sticker message, or its sticker_card")
+        return await self._send_content(
+            conv_id, "<sticker>", lambda sid, cid: im.sticker_body(conv_id, sid, card, cid), wait, **who)
+
+    async def send_group_invite(self, conv_id: str, invite: dict | str, *, wait: float = 5, **who) -> tuple[int, str]:
+        if isinstance(invite, str):
+            invite = await self.read_group_link(invite)
+            if not invite["conv_id"]:
+                raise ValueError("this link doesn't say which group it is")
+            if invite["conv_id"] in self._convs:
+                group = await self.get_conversation(invite["conv_id"])
+                invite = {**invite, "name": group["name"], "avatar": group["avatar"], "member_count": group["member_count"]}
+        me = await self.get_user(self._own_user_id) or {}
+        inviter = me.get("nick_name") or me.get("unique_id") or ""
+        return await self._send_content(
+            conv_id, f"<invitation to {invite['name']}>",
+            lambda sid, cid: im.invite_body(conv_id, sid, invite, inviter, cid), wait, **who)
 
     async def send_poll(self, conv_id: str, question: str, options: list[str], *, multiple: bool = False,
-                        hours: float = 24, wait: float = 5) -> tuple[int, str]:
+                        hours: float = 24, wait: float = 5, **who) -> tuple[int, str]:
         options = [str(o) for o in options]
         if not question or len(options) < 2 or not all(options):
             raise ValueError("a poll needs a question and at least two options")
@@ -871,22 +941,22 @@ class LttkClient:
             raise ValueError("the poll has to last some time")
         return await self._send_content(
             conv_id, f"<poll {question!r}>",
-            lambda sid, cid: im.poll_body(conv_id, sid, question, options, multiple, seconds, self._own_user_id, cid), wait)
+            lambda sid, cid: im.poll_body(conv_id, sid, question, options, multiple, seconds, self._own_user_id, cid), wait, **who)
 
-    async def send_music(self, conv_id: str, music_id: str, *, wait: float = 5) -> tuple[int, str]:
+    async def send_music(self, conv_id: str, music_id: str, *, wait: float = 5, **who) -> tuple[int, str]:
         detail = await self._run(api.get_music_detail, music_id, self._cookies)
         music = (detail.get("musicInfo") or {}).get("music") or {}
         if not music.get("id"):
             raise SendError(f"sound not available: {music_id}")
         return await self._send_content(
-            conv_id, f"<sound {music_id}>", lambda sid, cid: im.music_body(conv_id, sid, music, cid), wait)
+            conv_id, f"<sound {music_id}>", lambda sid, cid: im.music_body(conv_id, sid, music, cid), wait, **who)
 
-    async def send_live(self, conv_id: str, username: str, *, wait: float = 5) -> tuple[int, str]:
+    async def send_live(self, conv_id: str, username: str, *, wait: float = 5, **who) -> tuple[int, str]:
         user = (await self.get_profile(username))["user"]
         if not user.get("roomId"):
             raise SendError(f"@{user['uniqueId']} is not live")
         return await self._send_content(
-            conv_id, f"<LIVE of @{user['uniqueId']}>", lambda sid, cid: im.live_body(conv_id, sid, user, cid), wait)
+            conv_id, f"<LIVE of @{user['uniqueId']}>", lambda sid, cid: im.live_body(conv_id, sid, user, cid), wait, **who)
 
     async def _set_reaction(self, msg: dict | None, conv_id: str, msg_type: int, emoji: str, remove: bool):
         if msg is not None:
@@ -1113,7 +1183,7 @@ class LttkClient:
             self._on_typing(body)
 
     def _on_send_result(self, resp, body):
-        status, check = resp.int(3), body.int(5)
+        status, check, hidden = resp.int(3), body.int(5), body.int(3)
         client_id = body.str(4).lower() or self._sending.get(resp.int(2), "")
         if not client_id and len(self._pending) == 1:
             client_id = next(iter(self._pending))
@@ -1121,6 +1191,9 @@ class LttkClient:
         if status or check:
             detail = body.str(6) or resp.str(4)
             error = detail if detail and detail != "OK" else f"TikTok refused the message (code {check or status})"
+        elif hidden:
+            error = {1: "the bot is not in this chat", 4: "TikTok hid the message, only the bot can see it",
+                     5: "this person blocked the bot or can't get its messages"}.get(hidden, f"TikTok refused the message ({hidden})")
         self._confirm(client_id, body.int(1), error=error)
 
     def _on_push(self, notify):
@@ -1163,6 +1236,11 @@ class LttkClient:
         if msg["kind"] == "hidden":
             return
         self._store_msg(msg)
+        if msg["server_id"] in self._seen:
+            return
+        self._seen[msg["server_id"]] = None
+        while len(self._seen) > _CACHE_LIMIT:
+            self._seen.pop(next(iter(self._seen)))
         self._stop_typing(msg["conv_id"], msg["sender_id"])
         if msg["group_event"]:
             self._on_group_event(msg)

@@ -150,6 +150,64 @@ def _pages(count: int, fetch) -> list[dict]:
     return out[:count]
 
 
+def _item_pages(path: str, extra: dict, cookies: dict | None, count: int) -> list[dict]:
+    def fetch(cursor):
+        data = http.signed_get(path, {"count": 30, "cursor": cursor, "coverFormat": 2, "language": "en", **extra},
+                               cookies or config.COOKIES)
+        code = data.get("statusCode") or data.get("status_code")
+        if code:
+            raise TikTokError(f"{path}: {data.get('statusMsg') or data.get('status_msg') or code}")
+        return data.get("itemList") or [], int(data.get("cursor") or 0), data.get("hasMore")
+    return _pages(count, fetch)
+
+
+def search_videos(keyword: str, cookies: dict | None = None, count: int = 12) -> list[dict]:
+    search = {}
+
+    def fetch(cursor):
+        data = http.signed_get("/api/search/item/full/", {
+            "keyword": keyword, "count": 12, "cursor": cursor, "offset": cursor, "from_page": "search",
+            "is_non_personalized_search": 0, **search,
+        }, cookies or config.COOKIES)
+        if data.get("status_code"):
+            raise TikTokError(f"search: {data.get('status_msg') or data['status_code']}")
+        search.setdefault("search_id", (data.get("extra") or {}).get("logid", ""))
+        return data.get("item_list") or [], int(data.get("cursor") or 0), data.get("has_more")
+    return _pages(count, fetch)
+
+
+def get_reposts(username: str, cookies: dict | None = None, count: int = 30) -> list[dict]:
+    user = get_profile(username, cookies)["user"]
+    return _item_pages("/api/repost/item_list/", {"secUid": user["secUid"], "userId": user["id"]}, cookies, count)
+
+
+def get_sound_videos(music_id: str, cookies: dict | None = None, count: int = 30) -> list[dict]:
+    return _item_pages("/api/music/item_list/", {"musicID": music_id}, cookies, count)
+
+
+def get_hashtag_videos(name: str, cookies: dict | None = None, count: int = 30) -> list[dict]:
+    name = name.lstrip("#")
+    data = http.signed_get("/api/challenge/detail/", {"challengeName": name}, cookies or config.COOKIES)
+    tag = ((data.get("challengeInfo") or {}).get("challenge") or {}).get("id")
+    if not tag:
+        raise TikTokError(f"hashtag not found: #{name}")
+    return _item_pages("/api/challenge/item_list/", {"challengeID": tag}, cookies, count)
+
+
+def get_subtitles(item_id: str, cookies: dict | None = None) -> list[dict]:
+    item = (get_item_detail(item_id, cookies).get("itemInfo") or {}).get("itemStruct") or {}
+    return [{"language": s.get("LanguageCodeName", ""), "url": s["Url"], "translated": s.get("Source") == "MT"}
+            for s in (item.get("video") or {}).get("subtitleInfos") or [] if s.get("Url") and s.get("Format") == "webvtt"]
+
+
+def translate(text: str, to: str = "en", cookies: dict | None = None) -> str:
+    data = http.csrf_post("/aweme/v1/content/translation/", {}, cookies or config.COOKIES,
+                          {"content": text, "trg_lang": to, "scene": 50})
+    if data.get("status_code") or not data.get("translated_content"):
+        raise TikTokError(f"couldn't translate it: {data.get('status_msg') or data.get('status_code')}")
+    return data["translated_content"]
+
+
 def get_user_videos(username: str, cookies: dict | None = None, count: int = 30) -> list[dict]:
     cookies = cookies or config.COOKIES
     sec_uid = get_profile(username, cookies)["user"]["secUid"]

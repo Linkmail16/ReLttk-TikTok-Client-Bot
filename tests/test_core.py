@@ -548,3 +548,35 @@ def test_video_links(monkeypatch):
         with pytest.raises(http.TikTokError):
             api.item_id_of(bad)
     assert not [u for u in visited if "evil.com" in u]
+
+
+def test_video_searches(monkeypatch):
+    api, asked = mod("core.api"), []
+
+    def signed_get(path, extra, cookies, referer=""):
+        asked.append(path)
+        if path == "/api/user/detail/":
+            return {"userInfo": {"user": {"secUid": "s", "id": "1"}}}
+        if path == "/api/challenge/detail/":
+            return {"challengeInfo": {"challenge": {"id": "9"}}} if extra["challengeName"] == "cats" else {}
+        return {"itemList": [{"id": "a"}], "item_list": [{"id": "b"}], "statusCode": 0, "status_code": 0}
+    monkeypatch.setattr(http, "signed_get", signed_get)
+    assert api.search_videos("cats", {}) == [{"id": "b"}]
+
+    def search(path, extra, cookies, referer=""):
+        page = extra["cursor"]
+        ok = page == 0 or (extra["offset"], extra["search_id"]) == (page, "first")
+        return {"item_list": [{"id": page}] if ok else [], "cursor": page + 1, "has_more": page < 2, "extra": {"logid": "first" if not page else "x"}}
+    with monkeypatch.context() as m:
+        m.setattr(http, "signed_get", search)
+        assert [v["id"] for v in api.search_videos("cats", {}, 9)] == [0, 1, 2]
+    assert api.get_reposts("ann", {}) == api.get_sound_videos("5", {}) == api.get_hashtag_videos("#cats", {}) == [{"id": "a"}]
+    with pytest.raises(http.TikTokError):
+        api.get_hashtag_videos("nothing", {})
+    monkeypatch.setattr(http, "csrf_post", lambda path, extra, ck, form: {"status_code": 0, "translated_content": form["trg_lang"]})
+    assert api.translate("hola", "en", {}) == "en"
+
+
+def test_received_whispers():
+    m = parse(body({"text": "psst"}, conv=GROUP, ext={"s:visible": "100,200"}), "100")
+    assert (m["kind"], m["visible_to"], m["hidden_from"]) == ("text", ["100", "200"], [])

@@ -36,6 +36,7 @@ async def on_message(bot, msg):
 | **Groups** | Members with their role, group details and events: who joined, left, was removed, became admin or renamed it. Create groups, add and remove people, choose admins, change the name and approve who joins. |
 | **Send media** | Photos and videos from your disk, GIFs, sounds, TikTok videos, profiles and LIVEs. |
 | **Mentions** | Know when the bot is tagged, and tag people or everyone. |
+| **Whispers** | Messages in a group that only the people you choose can see. |
 | **Chat management** | Message requests, pin, mute, block, unsend, delete for me, mark as read and seen status. |
 | **Streaks** | Days, whether today is done and the time left to keep each one, with a warning before it is lost. |
 | **Plugins with hot reload** | Edit a plugin and it reloads instantly. Hooks for messages, calls, reactions, deletions and startup. |
@@ -140,6 +141,21 @@ async def on_message(bot, msg):
 ```
 
 `msg["mentions"]` has the ids of everyone tagged and `msg["mentions_all"]` is `True` for @everyone. To tag people, write `@name` in the text and pass `mentions={name: user_id}`; the id `"0"` tags the whole group.
+
+### Whispers
+
+In a group, a message can be seen only by the people you choose. The rest of the group doesn't see it in TikTok:
+
+```python
+async def on_message(bot, msg):
+    if msg["text"] == "/help" and msg["is_group"]:
+        await bot.send_message(text="only you can see this", msg=msg, visible_to=[msg["sender_id"]])
+```
+
+`hidden_from=[user_id]` does the opposite: everyone sees it except them. All the `send_` methods take them. They are tested with text, replies, photos, cards and stickers. Received whispers have who can see them in `msg["visible_to"]` or `msg["hidden_from"]`.
+
+> [!WARNING]
+> TikTok's app hides them, but we don't know if other programs could still get them. Don't send passwords or anything private this way.
 
 ### Ask and wait for the answer
 
@@ -270,16 +286,20 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `GET /api/messages` | Local cache: `conv_id`, `limit` |
 | `GET /api/messages/history` | `conv_id`, `count`, `cursor` (use `next_cursor` to go back) |
 | `GET /api/messages/download` | `id` |
-| `POST /api/messages/send` | `conv_id` and one of `text`, `video_id`, `video_url`, `profile`, `live` (username), `gif` (address), `music` (id), `card` (text, with `title` and `signature`), `poll` (question, with `options`, `multiple` and `hours`; only visual for now, votes don't count); `reply_to` and `mentions` (`{name: user id}`) with `text` |
+| `POST /api/messages/send` | `conv_id` and one of `text`, `video_id`, `video_url`, `profile`, `live` (username), `gif` (address), `music` (id), `card` (text, with `title` and `signature`), `sticker` (id of a cached sticker message, or its `sticker_card`), `invite` (group link), `poll` (question, with `options`, `multiple` and `hours`; only visual for now, votes don't count); `visible_to` or `hidden_from` (user ids) for whispers in groups; `reply_to` and `mentions` (`{name: user id}`) with `text` |
 | `POST /api/messages/photo` · `/video` | `conv_id` in the query and the file as the body |
 | `POST /api/messages/react` | `id`, `emoji`, `remove` |
 | `POST /api/messages/delete` | `id`, `everyone` |
 | `GET /api/messages/pinned` | `conv_id` |
+| `GET /api/messages/readers` | `id` |
 | `POST /api/messages/pin` | `conv_id`, `id`, `value` (`false` to unpin) |
 | `GET /api/users/{user_id}` · `/avatar` | |
 | `POST /api/users/{user_id}/block` | `value` (`false` to unblock) |
 | `GET /api/profiles/{username}` · `/api/items/{id}` · `/api/music/{id}` | |
 | `GET /api/profiles/{username}/videos` · `/api/items/{id}/comments` | `count`, up to 200 |
+| `GET /api/profiles/{username}/reposts` · `/api/search/videos` | `count`, and `q` for the search |
+| `GET /api/items/{id}/subtitles` | `language` |
+| `POST /api/translate` | `text`, `to` |
 | `GET /api/music/{id}/download` | |
 
 </details>
@@ -321,6 +341,8 @@ await bot.send_gif(conv_id, "https://media.tenor.com/...webp")
 await bot.send_music(conv_id, "7016547803243022337")   # share a sound
 await bot.send_live(conv_id, "username")               # share someone's LIVE
 await bot.send_card(conv_id, "happy birthday!", title="Ann", signature="Botty")   # greeting card
+await bot.send_sticker(conv_id, msg)                    # a sticker the bot got, or its msg["sticker_card"] saved before
+await bot.send_group_invite(conv_id, "https://tiktok.me/group/...")   # or a received msg["group_invite"]
 await bot.send_poll(conv_id, "lunch?", ["pizza", "sushi"], multiple=False, hours=24)   # only visual for now, see below
 await bot.delete_message(msg=msg)                      # delete for me, anyone's message
 await bot.delete_message_everyone(conv_id, server_id)  # unsend the bot's own message, up to 24 h
@@ -334,6 +356,7 @@ await bot.remove_reaction(emoji="🔥", msg=msg)
 await bot.send_typing(conv_id)                         # lasts about 4 s
 await bot.mark_read(conv_id)
 seen = await bot.is_seen(bot.get_message(client_id))   # private chats
+readers = await bot.get_readers(bot.get_message(client_id))   # ids of who has read it, in groups too
 
 # users and content
 user = await bot.get_user(msg["sender_id"])            # user["unique_id"], user["nick_name"]
@@ -343,6 +366,10 @@ following = await bot.get_following()                  # follow_status 2 = frien
 detail = await bot.get_item("7123456789")              # video detail
 track = await bot.get_music("7123456789")              # music detail
 videos = await bot.get_user_videos("username", count=30)    # like itemStruct: id, desc, stats, video...
+found = await bot.search_videos("cats", count=12)       # also get_reposts("username"), get_hashtag_videos("cats"), get_sound_videos(id)
+text = await bot.get_subtitles("7123456789", "eng")    # what is said in the video, None if it has no subtitles
+text = await bot.translate("buenos días", to="en")     # with TikTok's translator
+blocked = await bot.blocked_me(user_id)                # whether they blocked the bot's account
 comments = await bot.get_comments("7123456789", count=20)   # id, text, likes, replies, time, uid, username, nickname
 live = await bot.is_live(msg["live_room_id"])
 await bot.block_user(user_id)                          # unblock_user(user_id)
@@ -433,6 +460,8 @@ parsed = bot._proto_to_dict(raw)
 | `image_url`, `image_key` | Photo and the key that decrypts it; `bot.download(msg)` does both |
 | `video_url`, `video_duration` | Video recorded or sent from the gallery, and seconds. Live messages get the link a bit later: `bot.download(msg)` looks for it |
 | `sticker_url`, `sticker_id` | Sticker or GIF |
+| `sticker_card` | What `send_sticker` needs to send that sticker again |
+| `visible_to`, `hidden_from` | User ids, in [whispers](#whispers) |
 | `group_invite` | `{"invite_id", "conv_id", "name", "member_count", "avatar", "inviter"}` |
 | `greeting_card_text`, `greeting_card_title`, `greeting_card_signature` | Greeting card |
 | `voice_duration` | Voice note length. TikTok doesn't give the audio to the web client |

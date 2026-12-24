@@ -3,7 +3,7 @@ import json
 import re
 
 from .im import conv_type_of, parse_background
-from .pb import Message, parse, read_varint
+from .pb import Message, f_bytes, parse, read_varint
 
 _STICKER_URL = re.compile(rb"https://[A-Za-z0-9\-._~/:@!$&'()*+,;=%?]+")
 _DURATION = re.compile(r"(\d+):(\d\d)")
@@ -107,6 +107,11 @@ def _find_kv(buf: bytes, prefix: str = "a:", depth: int = 0) -> dict:
 def _sticker_url(raw: bytes) -> str:
     urls = [u.decode("latin-1") for u in _STICKER_URL.findall(raw)]
     return next((u for u in urls if "ibyteimg" in u or "tiktokcdn" in u), "")
+
+
+def _sticker_card(card: Message, scene: str) -> str:
+    parts = b"".join(f_bytes(n, v) for n, v in card.fields if n in (1, 2, 4, 200) and isinstance(v, bytes))
+    return f"{scene or 'sticker'}:{base64.b64encode(parts).decode()}" if card.bytes(1) else ""
 
 
 def _picture(m: Message) -> dict:
@@ -253,7 +258,7 @@ def _parse_message(body: bytes, m: Message, obj: dict, own_uid: str) -> dict:
         "mentions":    mentioned, "mentions_me": bool(own_uid) and own_uid in mentioned, "mentions_all": "0" in mentioned,
         "video_id": "", "video_creator": "", "music_id": "", "music_title": "",
         "sticker_id": "", "sticker_type": 0, "sticker_origin_video_id": "",
-        "sticker_creator_uid": "", "sticker_url": "", "voice_id": "", "voice_duration": "",
+        "sticker_creator_uid": "", "sticker_url": "", "sticker_card": "", "voice_id": "", "voice_duration": "",
         "image_url": "", "image_key": "", "image_width": 0, "image_height": 0,
         "video_url": "", "video_duration": 0,
         "live_room_id": "", "live_owner_id": "", "live_owner_name": "",
@@ -266,6 +271,8 @@ def _parse_message(body: bytes, m: Message, obj: dict, own_uid: str) -> dict:
         "quoted_msg_id": 0, "quoted_uid": "", "quoted_sec_uid": "", "quoted_awe_type": 0,
         "quoted_text": "", "quoted_video_id": "", "quoted_video_uid": "",
         "quoted_sticker_id": "", "quoted_sticker_url": "",
+        "visible_to":  re.findall(r"\d+", ext.get("s:visible", "")),
+        "hidden_from": re.findall(r"\d+", ext.get("s:invisible", "")),
         "reactions":   _reactions(m),
         "proto":       proto_to_dict(body),
     }
@@ -332,7 +339,8 @@ def _parse_message(body: bytes, m: Message, obj: dict, own_uid: str) -> dict:
                    sticker_id=meta.get("a:sticker_id", ""),
                    sticker_type=int(kind) if kind.isdecimal() else 0,
                    sticker_origin_video_id=meta.get("a:origin_video_id", ""),
-                   sticker_creator_uid=meta.get("a:sticker_creator_user_id", ""))
+                   sticker_creator_uid=meta.get("a:sticker_creator_user_id", ""),
+                   sticker_card=_sticker_card(card.msg(7), m.str(21)))
     elif awe == 1813:
         found = _DURATION.search(card.msg(14, 102, 3).str(1))
         msg.update(voice_id=m.msg(24).str(1), voice_duration=found.group(0) if found else "")

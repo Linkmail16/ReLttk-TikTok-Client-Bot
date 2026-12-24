@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-24, whispers
+
+### Added
+- Whispers: `visible_to` and `hidden_from` in all the `send_` methods, for messages in a group that only some people see
+- `send_sticker`: send again any sticker the bot has received
+- `send_group_invite`: the invitation card of a group, from its link
+- `get_readers`: who has read a message, in groups too
+- `get_subtitles`, `translate`, `search_videos`, `get_reposts`, `get_hashtag_videos` and `get_sound_videos`
+- `blocked_me`: whether someone blocked the bot's account
+
+### Fixed
+- A message TikTok accepts but hides from everyone else was reported as sent. Now it raises `SendError`
+- When TikTok delivers the same message twice, plugins only get it once
+
 ## 2026-12-24, helpers
 
 ### Added

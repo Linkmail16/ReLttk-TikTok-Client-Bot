@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import itertools
 import json
@@ -286,9 +287,14 @@ def set_setting(conv_id: str, short_id: int, cookies: dict, inbox: int = 0,
 
 
 def read_index(conv_id: str, short_id: int, own_uid: str, cookies: dict, inbox: int = 0) -> int:
+    indexes = read_indexes(conv_id, short_id, cookies, inbox)
+    return max((index for uid, index in indexes.items() if uid != own_uid), default=0)
+
+
+def read_indexes(conv_id: str, short_id: int, cookies: dict, inbox: int = 0) -> dict[str, int]:
     r = im_post("/v3/conversation/get_read_index", CMD_READ_INDEX,
                 f_varint(1, short_id) + f_varint(2, conv_type_of(conv_id)) + f_str(3, conv_id), cookies, inbox)
-    return max((p.int(3) for p in map(parse, r.all(1)) if str(p.int(1)) != own_uid), default=0)
+    return {str(p.int(1)): p.int(3) for p in map(parse, r.all(1))}
 
 
 def _send_body(conv_id: str, short_id: int, content: dict | str, msg_type: int, client_id: str) -> bytes:
@@ -312,6 +318,10 @@ def text_body(conv_id: str, short_id: int, text: str, client_id: str,
         ext = f_kv(5, "a:mentioned_uids", ",".join(dict.fromkeys(str(u) for u in mentions.values())))
     body = _send_body(conv_id, short_id, content, 7, client_id) + ext
     return body + f_bytes(11, _reference(quote)) if quote else body
+
+
+def visibility(visible_to: list[str], hidden_from: list[str]) -> bytes:
+    return b"".join(f_varint(15, int(u)) for u in visible_to) + b"".join(f_varint(16, int(u)) for u in hidden_from)
 
 
 def _rich_mentions(text: str, mentions: dict) -> tuple[str, list[dict]]:
@@ -424,6 +434,21 @@ def poll_body(conv_id: str, short_id: int, question: str, options: list[str], mu
             f_bytes(11, b"".join(f_bytes(n, f_str(1, t)) for n, t in lines)) + f_bytes(200, f_bytes(1, f_str(1, ""))))
     card = f_bytes(25, poll) + f_bytes(303, f_varint(1, 10001))
     return _send_body(conv_id, short_id, "", 1825, client_id) + f_bytes(13, card) + f_str(14, "poll_card")
+
+
+def sticker_body(conv_id: str, short_id: int, sticker: str, client_id: str) -> bytes:
+    scene, _, card = sticker.partition(":")
+    return (_send_body(conv_id, short_id, "", 1805, client_id) + f_bytes(13, f_bytes(7, base64.b64decode(card))) +
+            f_str(14, scene))
+
+
+def invite_body(conv_id: str, short_id: int, invite: dict, inviter: str, client_id: str) -> bytes:
+    group = {"conversation_id": invite["conv_id"], "conversation_short_id": int(invite["conv_id"]), "name": invite["name"],
+             "avatar_url": invite.get("avatar", ""), "group_size": invite.get("member_count", 0)}
+    return _send_body(conv_id, short_id, {
+        "aweType": 103301, "invite_id": invite["invite_id"], "group": group, "inviter_name": inviter,
+        "event_extra": {"invite_enter_from": "chat", "invite_enter_method": "share_link", "invite_event": "send_group_inv"},
+    }, 1033, client_id)
 
 
 def music_body(conv_id: str, short_id: int, music: dict, client_id: str) -> bytes:

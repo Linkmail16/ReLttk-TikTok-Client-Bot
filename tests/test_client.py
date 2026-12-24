@@ -700,6 +700,84 @@ def test_calls_reach_their_hook(online):
     assert [e for e, _ in online.events].count("call") == 2
 
 
+def test_whispers(online):
+    def audience():
+        sent = online.websocket.sent[-1].msg(8, 100)
+        return sent.ints(15), sent.ints(16)
+    run(online.send_message(GROUP, "hi", visible_to=[200, "200"]))
+    assert audience() == ([200, 100], [])
+    run(online.send_card(GROUP, "hi", hidden_from=["200"]))
+    assert audience() == ([], [200])
+    run(online.send_message(GROUP, "hi"))
+    assert audience() == ([], [])
+    count = len(online.websocket.sent)
+    for conv, who in ((PRIVATE, {"visible_to": ["200"]}), (GROUP, {"visible_to": []}), (GROUP, {"hidden_from": []}),
+                      (GROUP, {"visible_to": ["1"], "hidden_from": ["2"]}), (GROUP, {"visible_to": ["ann"]})):
+        with pytest.raises(ValueError):
+            run(online.send_message(conv, "secret", **who))
+    with pytest.raises(TypeError):
+        run(online.send_message(GROUP, "secret", visible_too=["200"]))
+    assert len(online.websocket.sent) == count
+
+
+def test_sticker_again(online):
+    card = pb.f_bytes(20, pb.f_bytes(7, pb.f_bytes(1, f_str(1, "uri") + f_str(2, "https://a.ibyteimg.com/x")) + f_varint(15, 3)))
+    receive(online, push(body(ctype=1805, tail=card + f_str(21, "video_sticker"))))
+    msg = online.get_message(str(SERVER_ID))
+    for sticker in (msg, msg["sticker_card"]):
+        run(online.send_sticker(PRIVATE, sticker))
+        sent = online.websocket.sent[-1].msg(8, 100)
+        assert (sent.int(6), sent.str(14), sent.msg(13, 7, 1).str(1), sent.msg(13, 7).int(15)) == (1805, "video_sticker", "uri", 0)
+    for bad in ({"sticker_card": ""}, "hello"):
+        with pytest.raises(ValueError):
+            run(online.send_sticker(PRIVATE, bad))
+
+
+def test_group_invitation(online):
+    async def link(url):
+        return {"conv_id": GROUP, "invite_id": "abc", "name": "Old name"}
+
+    async def group(conv_id):
+        return {"name": "Team", "avatar": "https://a", "member_count": 3}
+    online.read_group_link, online.get_conversation = link, group
+    run(online.send_group_invite(PRIVATE, "https://tiktok.me/group/x/"))
+    sent = online.websocket.sent[-1].msg(8, 100)
+    invite = mod("core.messages").parse_message(body(json.loads(sent.str(4)), ctype=1033))["group_invite"]
+    assert sent.int(6) == 1033 and invite == {
+        "invite_id": "abc", "conv_id": GROUP, "name": "Team", "member_count": 3, "avatar": "https://a", "inviter": "N"}
+
+
+def test_readers(online, monkeypatch):
+    monkeypatch.setattr(im, "read_indexes", lambda *a: {"100": 99, "200": 50, "300": 9, "400": 60})
+    msg = {"conv_id": GROUP, "msg_id": "50", "sender_id": "100"}
+    assert run(online.get_readers(msg)) == ["200", "400"]
+    with pytest.raises(ValueError):
+        run(online.get_readers({**msg, "msg_id": 0}))
+
+
+def test_message_delivered_twice(online):
+    receive(online, push(body({"text": "hi"})), push(body({"text": "hi"})), push(body({"text": "other"}, server_id=9)))
+    assert [d["text"] for e, d in online.events if e == "message"] == ["hi", "other"]
+
+
+def test_hidden_by_tiktok(online):
+    online.websocket.reply = lambda req: frame(100, f_varint(1, SERVER_ID) + f_varint(3, 4) + f_str(4, req.msg(8, 100).str(8)))
+    with pytest.raises(client_mod.SendError, match="only the bot"):
+        run(online.send_message(PRIVATE, "hi"))
+
+
+def test_subtitles_and_blocks(online, monkeypatch):
+    monkeypatch.setattr(api, "get_subtitles", lambda *a: [
+        {"language": "eng-US", "url": "mt", "translated": True}, {"language": "spa-ES", "url": "es", "translated": False},
+        {"language": "eng-US", "url": "asr", "translated": False}])
+    files = {"es": "hola", "asr": "hi &amp; bye", "mt": "bad"}
+    monkeypatch.setattr(mod("core.http"), "download", lambda url, *a: (
+        200, {}, f"WEBVTT\n\n1\n00:00:00.000 --> 00:00:01.000\n<b>{files[url]}</b>\n{files[url]}\n".encode()))
+    assert [run(online.get_subtitles("5", lang)) for lang in ("", "eng", "fra")] == ["hola", "hi & bye", None]
+    monkeypatch.setattr(api, "get_user_profiles", lambda ids, ck: [{"block_info": {"blocked_by": ids == ["7"]}}])
+    assert run(online.blocked_me(7)) is True and run(online.blocked_me("8")) is False
+
+
 def test_send_poll(online):
     run(online.send_poll(GROUP, "lunch?", ["pizza", "sushi"], multiple=True, hours=2))
     sent = online.websocket.sent[-1].msg(8, 100)

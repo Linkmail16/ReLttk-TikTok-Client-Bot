@@ -270,6 +270,40 @@ def test_helpers(bot):
     serve(bot, scenario)
 
 
+def test_whispers_and_stickers(bot):
+    calls = []
+
+    def record(name, result=(5, "cid")):
+        async def call(*args, **kw):
+            calls.append((name, args[1:], {k: v for k, v in kw.items() if v is not None}))
+            return result
+        return call
+    bot.send_message, bot.send_sticker, bot.send_group_invite = record("text"), record("sticker"), record("invite")
+    bot.get_readers, bot.translate, bot.get_subtitles = record("readers", ["200"]), record("translate", "hi"), record("subs", None)
+    bot.search_videos = bot.get_reposts = record("videos", [{"id": "1"}])
+    bot._store_msg(messages.parse_message(body({"text": "hi"}), "100"))
+
+    async def scenario(server, c):
+        async def send(**data):
+            return (await c.post("/api/messages/send", headers=AUTH, json={"conv_id": "7", **data})).status
+        assert await send(text="psst", visible_to=["200", 300]) == 200
+        assert await send(text="psst", visible_to="200") == 400
+        assert await send(sticker="sticker:YQ==", hidden_from=["1"]) == 200
+        assert await send(sticker="404") == 404
+        assert await send(invite="https://tiktok.me/group/x/") == 200
+
+        async def get(path):
+            return await (await c.get("/api/" + path, headers=AUTH)).json()
+        assert (await get(f"messages/readers?id={SERVER_ID}"))["readers"] == ["200"]
+        assert (await get("search/videos?q=cats"))["videos"] == (await get("profiles/ann/reposts"))["videos"] == [{"id": "1"}]
+        assert (await c.get("/api/items/5/subtitles", headers=AUTH)).status == 404
+        r = await c.post("/api/translate", headers=AUTH, json={"text": "hola"})
+        assert (await r.json())["text"] == "hi"
+    serve(bot, scenario)
+    assert calls[:3] == [("text", ("psst",), {"visible_to": ["200", "300"]}), ("sticker", ("sticker:YQ==",), {"hidden_from": ["1"]}),
+                         ("invite", ("https://tiktok.me/group/x/",), {})]
+
+
 def test_polls(bot):
     calls = []
 
