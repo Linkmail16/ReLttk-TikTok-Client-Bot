@@ -79,6 +79,7 @@ class ApiServer:
             web.get("/api/conversations/avatar", self.avatar),
             web.get("/api/conversations/join-requests", self.join_requests),
             web.post("/api/conversations/join-requests", self.answer_join),
+            web.post("/api/conversations/join-approval", self.join_approval),
             web.post("/api/conversations/edit", self.edit),
             web.post("/api/conversations/create", self.create),
             web.post("/api/conversations/members", self.change_members),
@@ -303,6 +304,11 @@ class ApiServer:
     async def answer_join(self, request):
         client, body = self._client(request), await self._body(request, "request_id")
         await client.answer_join_request(self._id(body, "request_id"), self._flag(body, "value", True))
+        return _reply()
+
+    async def join_approval(self, request):
+        client, body = self._client(request), await self._body(request, "conv_id")
+        await client.set_join_approval(str(body["conv_id"]), self._flag(body, "value", True))
         return _reply()
 
     @staticmethod

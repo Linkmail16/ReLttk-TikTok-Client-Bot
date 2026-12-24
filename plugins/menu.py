@@ -20,4 +20,4 @@ MENU_TEXT = (
 async def on_message(bot, msg):
     if msg["text"].strip().lower() != "/menu":
         return
-    await bot.send_message(text=_pad(MENU_TEXT), msg=msg)
+    await bot.send_message(text=_pad(MENU_TEXT), msg=msg, whisper=True)

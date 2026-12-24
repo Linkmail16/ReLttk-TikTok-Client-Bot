@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import io
 import json
 import sqlite3
 import subprocess
@@ -183,7 +184,17 @@ def test_qr_on_an_output_without_blocks(monkeypatch, capsys):
             pass
     monkeypatch.setattr(sys, "stdout", Old())
     qr._print_qr("https://x/qr")
-    assert "URL: https://x/qr" in lines
+    assert lines[-1] == "open this link on your phone: https://x/qr"
+
+
+def test_qr_and_link(monkeypatch, capsys):
+    pytest.importorskip("qrcode")
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding="utf-8"))
+    qr._print_qr("https://x/qr", "alice")
+    sys.stdout.flush()
+    shown = sys.stdout.buffer.getvalue().decode()
+    assert "camera with the account alice" in shown and "█" in shown
+    assert shown.strip().endswith("or open this link on your phone: https://x/qr")
 
 
 def test_chromium_cookies(tmp_path, monkeypatch):

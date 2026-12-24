@@ -720,6 +720,42 @@ def test_whispers(online):
     assert len(online.websocket.sent) == count
 
 
+def test_whisper_to_the_sender(online):
+    def last():
+        sent = online.websocket.sent[-1].msg(8, 100)
+        return sent.str(1), sent.ints(15)
+    msg = {"conv_id": GROUP, "sender_id": "200", "server_id": "5"}
+    run(online.send_message(text="psst", msg=msg, whisper=True))
+    assert last() == (GROUP, [200, 100])
+    run(online.send_message(text="hi", msg={**msg, "conv_id": PRIVATE}, whisper=True))
+    assert last() == (PRIVATE, [])
+    with pytest.raises(ValueError):
+        run(online.send_message(GROUP, "psst", whisper=True))
+
+
+@pytest.mark.parametrize("name", ["menu", "info", "streak"])
+def test_commands_answer_in_a_whisper(online, name):
+    online._plugins = {name: load(name)}
+    receive(online, push(body({"text": f"/{name}"}, conv=GROUP)))
+    assert online.websocket.sent[-1].msg(8, 100).ints(15) == [200, 100]
+
+
+def test_join_approval_and_missing_members(online, monkeypatch, capsys):
+    asked = []
+
+    async def request(cmd, conv, inner, timeout=10):
+        asked.append((cmd, [pb.parse(inner).int(i) for i in (1, 2, 3)]))
+        return pb.Message()
+    online._ws_request = request
+    run(online.set_join_approval(GROUP, True))
+    run(online.set_join_approval(GROUP, False))
+    assert asked == [(2023, [SHORT, 2, 1]), (2023, [SHORT, 2, 0])]
+    monkeypatch.setattr(im, "parse_conversation", lambda *a: {
+        "conv_id": GROUP, "last_index": 0, "badge": 0, "members": [{"uid": "100"}, {"uid": "200"}]})
+    run(online.create_group(["200", "300"]))
+    assert "couldn't add" in capsys.readouterr().out
+
+
 def test_sticker_again(online):
     card = pb.f_bytes(20, pb.f_bytes(7, pb.f_bytes(1, f_str(1, "uri") + f_str(2, "https://a.ibyteimg.com/x")) + f_varint(15, 3)))
     receive(online, push(body(ctype=1805, tail=card + f_str(21, "video_sticker"))))
@@ -1139,7 +1175,7 @@ def test_group_that_cant_be_named(online, monkeypatch):
     async def edit(conv_id, **kw):
         raise im.ImError("name not allowed")
     online._ws_request, online.edit_group = request, edit
-    monkeypatch.setattr(im, "parse_conversation", lambda *a: {"conv_id": GROUP, "last_index": 0, "badge": 0})
+    monkeypatch.setattr(im, "parse_conversation", lambda *a: {"conv_id": GROUP, "last_index": 0, "badge": 0, "members": []})
     assert run(online.create_group(["200"], "x")) == GROUP
 
 

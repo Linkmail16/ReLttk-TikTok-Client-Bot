@@ -304,6 +304,21 @@ def test_whispers_and_stickers(bot):
                          ("invite", ("https://tiktok.me/group/x/",), {})]
 
 
+def test_join_approval(bot):
+    calls = []
+
+    async def approval(*args):
+        calls.append(args)
+    bot.set_join_approval = approval
+
+    async def scenario(server, c):
+        for value, status in ((False, 200), ("false", 400)):
+            r = await c.post("/api/conversations/join-approval", headers=AUTH, json={"conv_id": "7", "value": value})
+            assert r.status == status
+    serve(bot, scenario)
+    assert calls == [("7", False)]
+
+
 def test_polls(bot):
     calls = []
 

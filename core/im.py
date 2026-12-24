@@ -23,7 +23,7 @@ CMD_CONV_INFO, CMD_SETTING, CMD_READ_INDEX, CMD_MARK_READ = 610, 921, 2000, 2002
 CMD_MESSAGE, CMD_DELETE_CHAT, CMD_GROUP_DISSOLVE = 2200, 603, 614
 CMD_GROUP_CREATE, CMD_GROUP_ADD, CMD_GROUP_REMOVE, CMD_GROUP_LEAVE = 609, 650, 651, 652
 CMD_GROUP_ROLE, CMD_GROUP_INFO, CMD_JOIN_ANSWER, CMD_JOIN_LIST = 655, 902, 2025, 2027
-CMD_PIN, CMD_UNPIN, CMD_PINS = 2203, 2204, 2205
+CMD_PIN, CMD_UNPIN, CMD_PINS, CMD_JOIN_SWITCH = 2203, 2204, 2205, 2023
 
 _seq = itertools.count(10001)
 
@@ -471,11 +471,12 @@ def live_body(conv_id: str, short_id: int, user: dict, client_id: str) -> bytes:
 
 
 def reaction_body(conv_id: str, short_id: int, server_id: int, client_msg_id: str,
-                  emoji: str, own_uid: str, remove: bool = False) -> bytes:
-    change = f_varint(1, int(remove)) + f_str(2, f"e:{emoji}") + f_str(4, own_uid)
+                  emoji: str | list[str], own_uid: str, remove: bool = False) -> bytes:
+    emojis = [emoji] if isinstance(emoji, str) else emoji
+    changes = b"".join(f_bytes(6, f_varint(1, int(remove)) + f_str(2, f"e:{e}") + f_str(4, own_uid)) for e in emojis)
     return f_bytes(1, (
         f_str(1, conv_id) + f_varint(2, conv_type_of(conv_id)) + f_varint(3, short_id) +
-        f_varint(4, server_id) + f_str(5, client_msg_id) + f_bytes(6, change)
+        f_varint(4, server_id) + f_str(5, client_msg_id) + changes
     )) + f_str(2, "deprecated")
 
 
@@ -522,6 +523,10 @@ def delete_chat_body(conv_id: str, short_id: int, last_index: int, badge: int) -
 
 def join_answer_body(request_id: str, approve: bool) -> bytes:
     return f_varint(1, int(request_id)) + f_varint(2, 2 if approve else 3)
+
+
+def join_switch_body(short_id: int, on: bool) -> bytes:
+    return f_varint(1, short_id) + f_varint(2, 2) + f_varint(3, int(on))
 
 
 def join_list_body(short_id: int, cursor: int = 0, limit: int = 50) -> bytes:
