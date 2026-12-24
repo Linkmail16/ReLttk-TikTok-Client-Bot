@@ -686,6 +686,20 @@ def test_send_card(online):
         run(online.send_card(PRIVATE, ""))
 
 
+def test_calls_reach_their_hook(online):
+    seen = []
+
+    def hook(name):
+        async def fn(b, m):
+            seen.append((name, m["own"], m["call_status"]))
+        return fn
+    online._plugins = {"p": types.SimpleNamespace(on_call=hook("call"), on_message=hook("message"))}
+    call = pb.f_bytes(20, pb.f_bytes(23, f_varint(2, 11)))
+    receive(online, push(body(ctype=1823, tail=call, server_id=1)), push(body(ctype=1823, sender=100, tail=call, server_id=2)))
+    assert sorted(seen) == [("call", False, "missed"), ("call", True, "cancelled"), ("message", False, "missed")]
+    assert [e for e, _ in online.events].count("call") == 2
+
+
 def test_send_poll(online):
     run(online.send_poll(GROUP, "lunch?", ["pizza", "sushi"], multiple=True, hours=2))
     sent = online.websocket.sent[-1].msg(8, 100)

@@ -1,6 +1,9 @@
 # Changelog
 
-## 2026-12-24, missed calls
+## 2026-12-24, calls
+
+### Added
+- `on_call` hook and `call` event in the API, for the calls the bot gets and the ones its account makes
 
 ### Fixed
 - A call to the bot that nobody answered had `call_status` = `cancelled`. Now it is `missed`, and `cancelled` is only for the calls its own account makes

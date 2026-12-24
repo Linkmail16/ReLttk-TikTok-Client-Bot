@@ -38,7 +38,7 @@ async def on_message(bot, msg):
 | **Mentions** | Know when the bot is tagged, and tag people or everyone. |
 | **Chat management** | Message requests, pin, mute, block, unsend, delete for me, mark as read and seen status. |
 | **Streaks** | Days, whether today is done and the time left to keep each one, with a warning before it is lost. |
-| **Plugins with hot reload** | Edit a plugin and it reloads instantly. Hooks for messages, reactions, deletions and startup. |
+| **Plugins with hot reload** | Edit a plugin and it reloads instantly. Hooks for messages, calls, reactions, deletions and startup. |
 | **History and cache** | Paginated conversation history plus a local SQLite cache of recent messages. |
 | **Downloads** | Save stickers, TikTok videos, photo posts and the photos and videos people send. |
 | **Local API** | Optional HTTP + WebSocket API to connect dashboards and other programs. |
@@ -126,6 +126,7 @@ async def on_message(bot, msg):
 | `on_poll_vote(bot, event)` | Someone votes in a group poll (`conv_id`, `sender_id`, `poll_id`, `server_id`). What they chose isn't sent |
 | `on_typing(bot, event)` | Someone starts or stops typing (`conv_id`, `sender_id`, `typing`, and `users` with everyone typing) |
 | `on_read(bot, event)` | Someone reads the chat (`conv_id`, `sender_id`, `index`) |
+| `on_call(bot, msg)` | A call ends, whether someone called the bot or its account called them (`msg["own"]`). See [below](#calls) |
 | `on_streak(bot, streak)` | A streak grows, is about to end or is lost |
 | `on_streak_expiring(bot, streak)` | A streak nobody kept today has 3 h left, and again in the last hour |
 
@@ -155,6 +156,17 @@ async def on_group_event(bot, event):
 When the bot itself leaves or is removed it gets `removed` with `about_me`: TikTok doesn't tell which of the two it was.
 
 Events with a visible notice also reach `on_message` with `msg["kind"] == "group_event"`, except the ones caused by the bot's own account.
+
+### Calls
+
+```python
+# plugins/missed.py
+async def on_call(bot, msg):
+    if msg["call_status"] == "missed":
+        await bot.send_message(text="can't talk right now, text me", msg=msg)
+```
+
+`msg` is the same as in `on_message`, with `call_status` and `call_duration`. TikTok only tells the web client when the call is over, so the bot can't know that it is ringing or answer it. Incoming calls also reach `on_message`, with `msg["kind"] == "call"`.
 
 ### What happens on reload
 
@@ -210,7 +222,7 @@ const ws = new WebSocket(`ws://127.0.0.1:3102/api/events?token=${token}&events=m
 ws.onmessage = (e) => console.log(JSON.parse(e.data));
 ```
 
-Events: `status`, `message`, `sent`, `reaction`, `delete`, `group_event`, `poll_vote`, `pin`, `typing`, `read`, `streak`, `streak_expiring`, `log`. Leave `events` out to get all of them.
+Events: `status`, `message`, `sent`, `reaction`, `delete`, `group_event`, `poll_vote`, `pin`, `typing`, `read`, `streak`, `streak_expiring`, `call`, `log`. Leave `events` out to get all of them.
 
 <details>
 <summary><b>Endpoints</b></summary>
