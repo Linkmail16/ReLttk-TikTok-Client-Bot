@@ -245,6 +245,31 @@ def test_avatars(bot):
     assert calls == [("7", ""), ("", "200"), ("8", "")]
 
 
+def test_helpers(bot):
+    def returns(value):
+        async def call(*args):
+            return value
+        return call
+    bot.get_unread, bot.mark_all_read = returns([{"conv_id": "7"}]), returns(3)
+    bot.get_user_videos, bot.get_comments = returns([{"id": "1"}]), returns([{"id": "2"}])
+    bot.get_chat_by_username, bot.download_music = returns("0:1:1:2"), returns((b"song", "5.m4a"))
+    bot.send_video_url = returns((5, "cid"))
+
+    async def scenario(server, c):
+        for path, key, expected in (("conversations?type=unread", "conversations", [{"conv_id": "7"}]),
+                                    ("profiles/ann/videos?count=5", "videos", [{"id": "1"}]),
+                                    ("items/9/comments", "comments", [{"id": "2"}])):
+            assert (await (await c.get(f"/api/{path}", headers=AUTH)).json())[key] == expected
+        assert await (await c.get("/api/music/5/download", headers=AUTH)).read() == b"song"
+        assert (await (await c.post("/api/conversations/read-all", headers=AUTH)).json())["done"] == 3
+        r = await c.post("/api/conversations/open", headers=AUTH, json={"username": "ann"})
+        assert (await r.json())["conv_id"] == "0:1:1:2"
+        assert (await c.post("/api/conversations/open", headers=AUTH, json={})).status == 400
+        r = await c.post("/api/messages/send", headers=AUTH, json={"conv_id": "7", "video_url": "https://vm.tiktok.com/a/"})
+        assert (await r.json())["server_id"] == "5"
+    serve(bot, scenario)
+
+
 def test_polls(bot):
     calls = []
 

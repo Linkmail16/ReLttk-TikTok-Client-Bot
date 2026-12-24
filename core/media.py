@@ -35,6 +35,10 @@ def image_extension(data: bytes) -> str:
     return "gif" if data[:4] == b"GIF8" else "bin"
 
 
+def audio_extension(data: bytes) -> str:
+    return "m4a" if data[4:8] == b"ftyp" else "mp3"
+
+
 def video_urls(video: dict) -> list[str]:
     variants = sorted(video.get("bitrateInfo") or [], key=lambda b: (b.get("CodecType") != "h264", -(b.get("Bitrate") or 0)))
     urls = [video.get("playAddr", "")]

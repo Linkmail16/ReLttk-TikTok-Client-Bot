@@ -141,6 +141,19 @@ async def on_message(bot, msg):
 
 `msg["mentions"]` has the ids of everyone tagged and `msg["mentions_all"]` is `True` for @everyone. To tag people, write `@name` in the text and pass `mentions={name: user_id}`; the id `"0"` tags the whole group.
 
+### Ask and wait for the answer
+
+```python
+async def on_message(bot, msg):
+    if msg["text"] == "/leave" and msg["is_group"] and await bot.is_admin(msg["conv_id"], msg["sender_id"]):
+        await bot.send_message(text="are you sure? yes / no", msg=msg)
+        answer = await bot.wait_for_message(msg["conv_id"], sender_id=msg["sender_id"], timeout=30)
+        if answer and answer["text"].lower() == "yes":
+            await bot.leave_group(msg["conv_id"])
+```
+
+`wait_for_message` returns the next message that matches, or `None` if nobody answers in time. For other conditions pass `check`, a function that gets the message and returns `True` or `False`. The answer also reaches `on_message`, like any other message.
+
 ### Group events
 
 ```python
@@ -236,7 +249,7 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `GET /health` | No token needed |
 | `GET /api/sessions` | |
 | `POST /api/sessions/{name}/start` · `/stop` | `stop` keeps the saved login |
-| `GET /api/conversations` | `type`: `all`, `private`, `groups`, `requests` |
+| `GET /api/conversations` | `type`: `all`, `private`, `groups`, `requests`, `unread` |
 | `GET /api/conversations/info` | `conv_id`. Groups include their members |
 | `GET /api/conversations/members` | `conv_id` |
 | `GET /api/conversations/avatar` | `conv_id`. The group's photo, or the other person's |
@@ -246,7 +259,8 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `POST /api/conversations/transfer` | `conv_id`, `user_id` of the new owner |
 | `POST /api/conversations/nickname` | `conv_id`, `nickname` (the bot's, in a group) |
 | `POST /api/conversations/leave` · `/dissolve` · `/delete` | `conv_id` |
-| `POST /api/conversations/open` | `user_id`. Returns the `conv_id` of the private chat |
+| `POST /api/conversations/read-all` | |
+| `POST /api/conversations/open` | `user_id` or `username`. Returns the `conv_id` of the private chat |
 | `GET /api/conversations/join-requests` | `conv_id` |
 | `POST /api/conversations/join-requests` | `request_id`, `value` (`false` to deny) |
 | `POST /api/conversations/edit` | `conv_id`, `name`, `description` (groups) |
@@ -256,7 +270,7 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `GET /api/messages` | Local cache: `conv_id`, `limit` |
 | `GET /api/messages/history` | `conv_id`, `count`, `cursor` (use `next_cursor` to go back) |
 | `GET /api/messages/download` | `id` |
-| `POST /api/messages/send` | `conv_id` and one of `text`, `video_id`, `profile`, `live` (username), `gif` (address), `music` (id), `card` (text, with `title` and `signature`), `poll` (question, with `options`, `multiple` and `hours`; only visual for now, votes don't count); `reply_to` and `mentions` (`{name: user id}`) with `text` |
+| `POST /api/messages/send` | `conv_id` and one of `text`, `video_id`, `video_url`, `profile`, `live` (username), `gif` (address), `music` (id), `card` (text, with `title` and `signature`), `poll` (question, with `options`, `multiple` and `hours`; only visual for now, votes don't count); `reply_to` and `mentions` (`{name: user id}`) with `text` |
 | `POST /api/messages/photo` · `/video` | `conv_id` in the query and the file as the body |
 | `POST /api/messages/react` | `id`, `emoji`, `remove` |
 | `POST /api/messages/delete` | `id`, `everyone` |
@@ -265,6 +279,8 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `GET /api/users/{user_id}` · `/avatar` | |
 | `POST /api/users/{user_id}/block` | `value` (`false` to unblock) |
 | `GET /api/profiles/{username}` · `/api/items/{id}` · `/api/music/{id}` | |
+| `GET /api/profiles/{username}/videos` · `/api/items/{id}/comments` | `count`, up to 200 |
+| `GET /api/music/{id}/download` | |
 
 </details>
 
@@ -297,6 +313,7 @@ flowchart LR
 server_id, client_id = await bot.send_message(text="hello!", msg=msg)    # replies to msg
 await bot.send_message(conv_id, "hello!")                                # without quoting
 await bot.send_video(conv_id, "7123456789")            # share a TikTok video or photo post
+await bot.send_video_url(conv_id, "https://vm.tiktok.com/...")   # the same, from its link
 await bot.send_profile(conv_id, "username")            # share a profile card
 await bot.send_photo(conv_id, "photo.jpg")             # a path or the bytes: JPEG, PNG, WebP or GIF
 await bot.send_video_file(conv_id, "clip.mp4")         # your own video
@@ -325,6 +342,8 @@ found = await bot.search_users("keyword")
 following = await bot.get_following()                  # follow_status 2 = friends
 detail = await bot.get_item("7123456789")              # video detail
 track = await bot.get_music("7123456789")              # music detail
+videos = await bot.get_user_videos("username", count=30)    # like itemStruct: id, desc, stats, video...
+comments = await bot.get_comments("7123456789", count=20)   # id, text, likes, replies, time, uid, username, nickname
 live = await bot.is_live(msg["live_room_id"])
 await bot.block_user(user_id)                          # unblock_user(user_id)
 
@@ -333,8 +352,11 @@ convs = await bot.get_conversations()
 groups = await bot.get_groups()
 privates = await bot.get_private_chats()
 requests = await bot.get_requests()                    # accept_request(conv_id)
+unread = await bot.get_unread()                        # only chats with unread messages
+await bot.mark_all_read()                              # returns how many
 chat = await bot.get_conversation(conv_id)             # one chat, up to date
 conv_id = await bot.get_chat_with(user_id)             # private chat with someone
+conv_id = await bot.get_chat_by_username("username")   # the same, from their @
 await bot.delete_conversation(conv_id)                 # only on the bot's side
 group = await bot.get_group(conv_id)                   # + description, owner_uid, my_role, created_at, join_approval...
 members = await bot.get_group_members(conv_id)         # uid, role, me, username, nickname, group_nickname, avatar
@@ -363,6 +385,8 @@ streak = bot.get_streak(conv_id)                       # one chat, None if there
 msgs = await bot.fetch_history(conv_id, count=20)
 page = await bot.fetch_history_page(conv_id, count=20)
 older = await bot.fetch_history_page(conv_id, cursor=page["next_cursor"])   # if page["has_more"]
+async for m in bot.iter_history(conv_id, limit=500):   # page after page, limit=0 for everything
+    print(m["text"])
 
 now = await bot.fetch_message(msg)                     # one message as it is now, None if it's gone
 
@@ -374,6 +398,7 @@ recent = bot.get_messages(conv_id, limit=50)
 result = await bot.download(msg)                       # or bot.download_item("7123456789")
 if result:
     data, filename = result
+song = await bot.download_music("7016547803243022337")
 photo = await bot.download_avatar(conv_id)             # the group's or the other person's, or user_id="..."
 
 # debugging the protobuf

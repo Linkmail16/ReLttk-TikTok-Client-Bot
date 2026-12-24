@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import urllib.parse
 import urllib.request
 
@@ -136,6 +137,62 @@ def get_item_detail(item_id: str, cookies: dict | None = None) -> dict:
 def get_music_detail(music_id: str, cookies: dict | None = None) -> dict:
     return http.signed_get("/api/music/detail/", {"musicId": music_id, "language": "es"},
                            cookies or config.COOKIES, f"{http.WEB}/music/sound-{music_id}")
+
+
+def _pages(count: int, fetch) -> list[dict]:
+    out, cursor = [], 0
+    while len(out) < count:
+        items, next_cursor, more = fetch(cursor)
+        out += items
+        if not items or not more or next_cursor in (0, cursor):
+            break
+        cursor = next_cursor
+    return out[:count]
+
+
+def get_user_videos(username: str, cookies: dict | None = None, count: int = 30) -> list[dict]:
+    cookies = cookies or config.COOKIES
+    sec_uid = get_profile(username, cookies)["user"]["secUid"]
+
+    def fetch(cursor):
+        data = http.signed_get("/api/post/item_list/", {
+            "secUid": sec_uid, "count": 30, "cursor": cursor, "coverFormat": 2,
+        }, cookies, f"{http.WEB}/@{username.lstrip('@')}")
+        if data.get("statusCode"):
+            raise TikTokError(f"videos of {username}: {data.get('statusMsg') or data['statusCode']}")
+        return data.get("itemList") or [], int(data.get("cursor") or 0), data.get("hasMore")
+    return _pages(count, fetch)
+
+
+def get_comments(item_id: str, cookies: dict | None = None, count: int = 20) -> list[dict]:
+    def fetch(cursor):
+        data = http.signed_get("/api/comment/list/", {"aweme_id": item_id, "count": 20, "cursor": cursor},
+                               cookies or config.COOKIES)
+        if data.get("status_code"):
+            raise TikTokError(f"comments of {item_id}: {data.get('status_msg') or data['status_code']}")
+        return data.get("comments") or [], int(data.get("cursor") or 0), data.get("has_more")
+    return [{
+        "id": str(c.get("cid", "")), "text": c.get("text", ""), "likes": c.get("digg_count", 0),
+        "replies": c.get("reply_comment_total", 0), "time": c.get("create_time", 0),
+        "uid": str((c.get("user") or {}).get("uid", "")), "username": (c.get("user") or {}).get("unique_id", ""),
+        "nickname": (c.get("user") or {}).get("nickname", ""),
+    } for c in _pages(count, fetch)]
+
+
+_ITEM_PATH = re.compile(r"/(?:video|photo)/(\d+)")
+
+
+def item_id_of(url: str) -> str:
+    for _ in range(5):
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        if parts.scheme != "https" or not (host == "tiktok.com" or host.endswith(".tiktok.com")):
+            break
+        found = _ITEM_PATH.search(parts.path)
+        if found:
+            return found.group(1)
+        url = http.redirect_of(url)
+    raise TikTokError("not a link to a TikTok video")
 
 
 def check_live(room_ids: list[str]) -> dict[str, bool]:

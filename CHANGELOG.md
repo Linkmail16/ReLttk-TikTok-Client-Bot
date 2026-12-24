@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-24, helpers
+
+### Added
+- `wait_for_message`: ask something and wait for the answer
+- `iter_history`: go through a whole chat without handling pages
+- `get_unread` and `mark_all_read`
+- `get_chat_by_username` and `is_admin`
+- `get_user_videos`, `get_comments` and `download_music`
+- `send_video_url`: share a video from its link, short ones too
+- The same in the API, except `wait_for_message`, `iter_history` and `is_admin`
+
 ## 2026-12-24, photos
 
 ### Added
