@@ -539,6 +539,10 @@ This started as a personal project and is still early, so expect rough edges. Bu
 
 If ReLttk is useful to you, a star helps other people find it.
 
+## Credits
+
+Only the `X-Dynosaur` and `X-Gnarly` signers (`signers/xdynosaur.py` and `signers/xgnarly.py`) are based on [tiktok-web-signer](https://github.com/DudeGeorgesTG/tiktok-web-signer) by [DudeGeorgesTG](https://github.com/DudeGeorgesTG).
+
 ## License
 
 [MIT](LICENSE)
