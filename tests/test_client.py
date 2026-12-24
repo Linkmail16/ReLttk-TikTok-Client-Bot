@@ -686,6 +686,17 @@ def test_send_card(online):
         run(online.send_card(PRIVATE, ""))
 
 
+def test_send_poll(online):
+    run(online.send_poll(GROUP, "lunch?", ["pizza", "sushi"], multiple=True, hours=2))
+    sent = online.websocket.sent[-1].msg(8, 100)
+    poll = mod("core.messages").parse_message(body(ctype=1825, tail=pb.f_bytes(20, sent.bytes(13))))["poll"]
+    assert (sent.int(6), sent.str(14), sent.msg(13, 25).int(5)) == (1825, "poll_card", 1)
+    assert (poll["question"], [o["text"] for o in poll["options"]]) == ("lunch?", ["pizza", "sushi"])
+    for bad in (("", ["a", "b"]), ("q", ["a"]), ("q", ["a", ""])):
+        with pytest.raises(ValueError):
+            run(online.send_poll(GROUP, *bad))
+
+
 def test_pinned_messages(online, monkeypatch):
     receive(online, push(body({"text": "hi"})))
     asked = []

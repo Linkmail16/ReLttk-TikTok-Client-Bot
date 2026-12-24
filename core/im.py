@@ -1,6 +1,7 @@
 import hashlib
 import itertools
 import json
+import random
 import re
 import time
 import urllib.parse
@@ -410,6 +411,19 @@ def card_body(conv_id: str, short_id: int, text: str, title: str, signature: str
     card = (f_bytes(2, f_str(1, title) + f_str(2, text) + f_str(3, signature) + f_varint(4, 1) + f_str(5, "normal")) +
             f_bytes(101, b"".join(f_bytes(n, f_str(1, t)) for n, t in lines)) + f_bytes(200, f_bytes(1, f_str(1, ""))))
     return _send_body(conv_id, short_id, "", 1814, client_id) + f_bytes(13, f_bytes(15, card)) + f_str(14, "greeting_card")
+
+
+def poll_body(conv_id: str, short_id: int, question: str, options: list[str], multiple: bool, seconds: int,
+              own_uid: str, client_id: str) -> bytes:
+    poll_id = random.randrange(2 * 10**14, 3 * 10**14)
+    lines = ((1, "created a poll"), (2, "created a poll"), (3, "[poll]"), (6, f"Poll: {question}"), (7, f"Poll: {question}"))
+    poll = (f_varint(1, poll_id) + f_varint(2, int(own_uid)) + f_bytes(3, f_str(1, question)) +
+            b"".join(f_bytes(4, f_varint(1, i) + f_bytes(2, f_str(1, text))) for i, text in enumerate(options, 1)) +
+            (f_varint(5, 1) if multiple else b"") + f_varint(6, 1) +
+            f_varint(7, int((time.time() + seconds) * 1000)) + f_varint(8, seconds) +
+            f_bytes(11, b"".join(f_bytes(n, f_str(1, t)) for n, t in lines)) + f_bytes(200, f_bytes(1, f_str(1, ""))))
+    card = f_bytes(25, poll) + f_bytes(303, f_varint(1, 10001))
+    return _send_body(conv_id, short_id, "", 1825, client_id) + f_bytes(13, card) + f_str(14, "poll_card")
 
 
 def music_body(conv_id: str, short_id: int, music: dict, client_id: str) -> bytes:

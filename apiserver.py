@@ -390,9 +390,9 @@ class ApiServer:
     async def send(self, request):
         client, body = self._client(request), await self._body(request, "conv_id")
         conv_id = str(body["conv_id"])
-        given = [k for k in ("text", "video_id", "profile", "live", "gif", "music", "card") if body.get(k)]
+        given = [k for k in ("text", "video_id", "profile", "live", "gif", "music", "card", "poll") if body.get(k)]
         if len(given) != 1:
-            raise BadRequest("send exactly one of: text, video_id, profile, live, gif, music, card")
+            raise BadRequest("send exactly one of: text, video_id, profile, live, gif, music, card, poll")
         if given == ["text"]:
             quoted = self._cached(client, body["reply_to"]) if body.get("reply_to") else None
             mentions = body.get("mentions")
@@ -402,6 +402,12 @@ class ApiServer:
         elif given == ["card"]:
             sent = await client.send_card(conv_id, str(body["card"]), str(body.get("title") or ""),
                                           str(body.get("signature") or ""))
+        elif given == ["poll"]:
+            options, hours = body.get("options"), body.get("hours", 24)
+            if not isinstance(options, list) or isinstance(hours, bool) or not isinstance(hours, (int, float)):
+                raise BadRequest("a poll needs options (a list) and hours (a number)")
+            sent = await client.send_poll(conv_id, str(body["poll"]), options,
+                                          multiple=self._flag(body, "multiple"), hours=hours)
         else:
             kind = given[0]
             method = {"video_id": client.send_video, "profile": client.send_profile, "live": client.send_live,

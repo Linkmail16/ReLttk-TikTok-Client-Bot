@@ -227,6 +227,24 @@ def test_missing_and_unreachable_items(bot):
     serve(bot, scenario)
 
 
+def test_polls(bot):
+    calls = []
+
+    async def send_poll(*args, **kw):
+        calls.append((args, kw))
+        return 5, "cid"
+    bot.send_poll = send_poll
+
+    async def scenario(server, c):
+        async def post(**data):
+            return (await c.post("/api/messages/send", headers=AUTH, json={"conv_id": "7", "poll": "lunch?", **data})).status
+        assert await post(options=["a", "b"], multiple=True, hours=2) == 200
+        for bad in ({}, {"options": "ab"}, {"options": ["a", "b"], "hours": "2"}, {"options": ["a", "b"], "multiple": "no"}):
+            assert await post(**bad) == 400
+    serve(bot, scenario)
+    assert calls == [(("7", "lunch?", ["a", "b"]), {"multiple": True, "hours": 2})]
+
+
 def test_cards_and_pins(bot):
     calls = []
 

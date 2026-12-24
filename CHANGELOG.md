@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-24, polls
+
+### Added
+- `send_poll`, also in the API. It is only visual for now: the poll shows up in the chat, but votes don't count
+
 ## 2026-12-24, cards and pins
 
 ### Added

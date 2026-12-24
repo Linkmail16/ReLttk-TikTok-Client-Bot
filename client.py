@@ -809,6 +809,18 @@ class LttkClient:
         return await self._send_content(
             conv_id, f"<card {text!r}>", lambda sid, cid: im.card_body(conv_id, sid, text, title, signature, cid), wait)
 
+    async def send_poll(self, conv_id: str, question: str, options: list[str], *, multiple: bool = False,
+                        hours: float = 24, wait: float = 5) -> tuple[int, str]:
+        options = [str(o) for o in options]
+        if not question or len(options) < 2 or not all(options):
+            raise ValueError("a poll needs a question and at least two options")
+        seconds = int(hours * 3600)
+        if seconds <= 0:
+            raise ValueError("the poll has to last some time")
+        return await self._send_content(
+            conv_id, f"<poll {question!r}>",
+            lambda sid, cid: im.poll_body(conv_id, sid, question, options, multiple, seconds, self._own_user_id, cid), wait)
+
     async def send_music(self, conv_id: str, music_id: str, *, wait: float = 5) -> tuple[int, str]:
         detail = await self._run(api.get_music_detail, music_id, self._cookies)
         music = (detail.get("musicInfo") or {}).get("music") or {}
