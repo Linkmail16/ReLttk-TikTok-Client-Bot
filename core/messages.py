@@ -354,8 +354,9 @@ def _parse_message(body: bytes, m: Message, obj: dict, own_uid: str) -> dict:
         call = card.msg(23)
         texts = call.msg(4)
         status = call.int(2)
+        state = _CALL_STATUS.get(status, "")
         msg.update(text=texts.msg(1 if msg["own"] else 2).str(1) or texts.msg(3).str(1) or "[call]",
-                   call_status=_CALL_STATUS.get(status, ""),
+                   call_status="missed" if state == "cancelled" and not msg["own"] else state,
                    call_duration=call.int(3) // 1000 if status in (7, 14) else 0)
 
     if msg["kind"] == "text" and not msg["text"]:
