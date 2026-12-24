@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-24, whispered answers
+
+### Added
+- `send_message(..., whisper=True)` answers only the person who wrote. `/menu`, `/info` and `/streak` use it in groups
+- `set_join_approval`: whether new people need to be approved to join a group. Also in the API
+- `send_reaction` takes a list of emojis
+- The login shows a short link next to the QR, to open it on the phone instead of scanning
+
+### Fixed
+- `create_group` says in the log who couldn't be added
+
 ## 2026-12-24, whispers
 
 ### Added

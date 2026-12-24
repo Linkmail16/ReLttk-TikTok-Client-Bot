@@ -188,24 +188,26 @@ def _shorten_url(opener, index_url: str, did: str) -> str:
     return entries[0]["short_url"]
 
 
-def _print_qr(url: str):
-    shown = False
+def _print_qr(url: str, account: str = ""):
+    who = f" with the account {account}" if account else ""
+    drawing = io.StringIO()
     try:
         import qrcode
         qr = qrcode.QRCode(border=1)
         qr.add_data(url)
         qr.make(fit=True)
-        drawing = io.StringIO()
         qr.print_ascii(out=drawing, invert=True)
         drawing.getvalue().encode(sys.stdout.encoding or "ascii")
-        print(drawing.getvalue(), flush=True)
-        shown = sys.stdout.isatty()
     except ImportError:
-        _log.warn("qrlogin", "install qrcode: pip install qrcode")
+        _log.warn("qrlogin", "install qrcode to see the QR: pip install qrcode")
+        drawing = None
     except UnicodeEncodeError:
-        _log.warn("qrlogin", "this output can't show the QR, turn the address into one")
-    if not shown:
-        _log.info("qrlogin", f"URL: {url}")
+        _log.warn("qrlogin", "this output can't show the QR")
+        drawing = None
+    if drawing:
+        _log.info("qrlogin", f"scan this QR with your phone's camera{who}:\n")
+        print(drawing.getvalue(), flush=True)
+    _log.info("qrlogin", f"{'or open' if drawing else 'open'} this link on your phone{'' if drawing else who}: {url}")
 
 
 def _write_cookies(cookies: dict, username: str = "_temp", device_id: str = "") -> str:
@@ -574,9 +576,7 @@ def _try_login(did: str, stop: threading.Event, account: str = "") -> dict | Non
         _log.warn("qrlogin", f"couldn't shorten URL ({e}), using original URL")
         short_url = index_url
 
-    _log.info("qrlogin", f"scan this QR with TikTok{f' using the account {account}' if account else ''}:\n")
-    _print_qr(short_url)
-    print()
+    _print_qr(short_url, account)
 
     ms_token = _fetch_ms_token(did) or next((c.value for c in jar if c.name == "msToken"), "")
 

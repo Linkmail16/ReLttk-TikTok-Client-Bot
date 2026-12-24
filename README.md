@@ -30,7 +30,7 @@ async def on_message(bot, msg):
 |---|---|
 | **Pure API** | Talks to TikTok's internal endpoints directly. No Selenium, Playwright or Puppeteer. |
 | **Local request signing** | `X-Dynosaur` and `X-Gnarly` are computed in pure Python. No external signing service. |
-| **QR login** | Scan with the TikTok app and you're in. Handles 2FA / identity checks (SMS, email or password). Re-asks for the QR when the session expires. |
+| **QR login** | Scan with your phone's camera, or open the link it gives you, and you're in. Handles 2FA / identity checks (SMS, email or password). Re-asks for the QR when the session expires. |
 | **Real-time DMs** | Private chats and groups over WebSocket: messages, reactions, deletions, typing and read receipts as they happen. |
 | **Every message type** | Text, videos, photos, music, stickers, voice notes, calls, stories, live streams, profiles and more. |
 | **Groups** | Members with their role, group details and events: who joined, left, was removed, became admin or renamed it. Create groups, add and remove people, choose admins, change the name and approve who joins. |
@@ -62,7 +62,7 @@ python main.py
 
 **3. Log in**
 
-A QR code shows up in the terminal. Scan it with the TikTok app. The session is saved to `session/<username>.json`, so next time it starts straight away.
+A QR code shows up in the terminal, with a short link below. Scan it with your phone's camera or open the link on the phone, and accept in the TikTok app. The session is saved to `session/<username>.json`, so next time it starts straight away.
 
 Send `/ping` to the account from another one and it answers `pong`.
 
@@ -148,9 +148,11 @@ In a group, a message can be seen only by the people you choose. The rest of the
 
 ```python
 async def on_message(bot, msg):
-    if msg["text"] == "/help" and msg["is_group"]:
-        await bot.send_message(text="only you can see this", msg=msg, visible_to=[msg["sender_id"]])
+    if msg["text"] == "/help":
+        await bot.send_message(text="only you can see this", msg=msg, whisper=True)
 ```
+
+`whisper=True` answers only the person who wrote, and in a private chat it sends a normal message. To choose who sees it, pass `visible_to=[user_id, ...]`.
 
 `hidden_from=[user_id]` does the opposite: everyone sees it except them. All the `send_` methods take them. They are tested with text, replies, photos, cards and stickers. Received whispers have who can see them in `msg["visible_to"]` or `msg["hidden_from"]`.
 
@@ -213,10 +215,10 @@ So don't keep important state at module level. Store it on the `bot` object, in 
 | Command | Description |
 |---|---|
 | `/ping` | Replies `pong` and unsends it after 3 s |
-| `/info` | Shows the sender's username and user ID |
+| `/info` | Shows the sender's username and user ID, as a whisper in groups |
 | `/react [emoji]` | Reacts to the message |
-| `/streak` | Days of the chat's streak and time left to keep it |
-| `/menu` | Lists the available commands |
+| `/streak` | Days of the chat's streak and time left to keep it, as a whisper in groups |
+| `/menu` | Lists the available commands, as a whisper in groups |
 | `/dl` | As a reply to a video, photo or sticker: downloads it to `downloads/` |
 
 The bot never answers a shared video or photo on its own, only when someone asks with `/dl`. To reply with a link instead of saving the file, set `UPLOAD_URL` in `plugins/download.py` to a host that takes a multipart POST with a `file` field and returns `{"url": "..."}`.
@@ -279,6 +281,7 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `POST /api/conversations/open` | `user_id` or `username`. Returns the `conv_id` of the private chat |
 | `GET /api/conversations/join-requests` | `conv_id` |
 | `POST /api/conversations/join-requests` | `request_id`, `value` (`false` to deny) |
+| `POST /api/conversations/join-approval` | `conv_id`, `value` |
 | `POST /api/conversations/edit` | `conv_id`, `name`, `description` (groups) |
 | `POST /api/conversations/accept` · `/read` | `conv_id` |
 | `POST /api/conversations/pin` · `/mute` · `/typing` | `conv_id`, `value` (default `true`) |
@@ -351,7 +354,7 @@ await bot.pin_message(msg=msg)                         # unpin_message(msg=msg)
 pinned = await bot.get_pinned_messages(conv_id)
 
 # reactions, typing, read
-await bot.send_reaction(emoji="🔥", msg=msg)
+await bot.send_reaction(emoji="🔥", msg=msg)            # a list sends several, but the app only shows one per person
 await bot.remove_reaction(emoji="🔥", msg=msg)
 await bot.send_typing(conv_id)                         # lasts about 4 s
 await bot.mark_read(conv_id)
@@ -399,6 +402,7 @@ await bot.leave_group(conv_id)
 await bot.dissolve_group(conv_id)                      # closes it for everyone, can't be undone
 waiting = await bot.get_join_requests(conv_id)         # request_id, uid, time, invited_by
 await bot.answer_join_request(request_id, approve=True)
+await bot.set_join_approval(conv_id, True)             # whether new people need to be approved
 info = await bot.read_group_link("https://tiktok.me/group/...")            # conv_id, invite_id, name
 await bot.set_pinned(conv_id, True)
 await bot.set_muted(conv_id, True)

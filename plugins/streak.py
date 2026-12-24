@@ -16,4 +16,4 @@ async def on_message(bot, msg):
             text += f"\n{_left(s['seconds_left'])} left to keep it going"
     else:
         text = f"🩶 {s['days']} days, but nobody has kept it today\n{_left(s['seconds_left'])} left before it's lost"
-    await bot.send_message(text=text, msg=msg)
+    await bot.send_message(text=text, msg=msg, whisper=True)

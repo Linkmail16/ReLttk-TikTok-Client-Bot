@@ -460,6 +460,11 @@ class LttkClient:
         r = await self._ws_request(im.CMD_GROUP_INFO, conv, im.group_info_body(conv_id, conv["short_id"], name, description))
         im.check_result(r, 2, 4, 5)
 
+    async def set_join_approval(self, conv_id: str, on: bool = True):
+        conv = await self._group_conv(conv_id)
+        r = await self._ws_request(im.CMD_JOIN_SWITCH, conv, im.join_switch_body(conv["short_id"], on))
+        im.check_result(r, 2, 3, 4)
+
     async def read_group_link(self, url: str) -> dict:
         return await self._run(api.read_group_link, url)
 
@@ -473,6 +478,9 @@ class LttkClient:
         if not conv:
             raise http.TikTokError("TikTok didn't return the new group")
         self._remember_convs([conv])
+        missing = set(uids) - {m["uid"] for m in conv["members"]}
+        if missing:
+            _log.warn("lttk", f"couldn't add to the group {conv['conv_id']}: {', '.join(sorted(missing))}")
         if name:
             try:
                 await self.edit_group(conv["conv_id"], name=name)
@@ -848,9 +856,13 @@ class LttkClient:
     async def send_message(self, conv_id: str = "", text: str = "", short_id: int = 0,
                            quote: dict | None = None, *, msg: dict | None = None,
                            awe_type: int | None = None, mentions: dict | None = None,
-                           wait: float = 5, **who) -> tuple[int, str]:
+                           wait: float = 5, whisper: bool = False, **who) -> tuple[int, str]:
+        if whisper and msg is None:
+            raise ValueError("whisper needs the msg to answer")
         if msg is not None:
             conv_id = conv_id or msg["conv_id"]
+            if whisper and im.conv_type_of(conv_id) == 2:
+                who["visible_to"] = [msg["sender_id"]]
             if quote is None and msg.get("server_id"):
                 quote = self._quote_of(msg)
         return await self._send_content(
@@ -965,9 +977,12 @@ class LttkClient:
         if not msg_type:
             raise ValueError("the message to react to has no server id")
         client_id = (msg or self.get_message(str(msg_type)) or {}).get("client_msg_id") or str(uuid.uuid4())
+        await self._react(conv_id, msg_type, client_id, emoji, remove)
+
+    async def _react(self, conv_id: str, server_id: int, client_id: str, emoji: str | list[str], remove: bool):
         conv = await self._accepted_conv(conv_id)
         await self._send_frame(im.CMD_REACT, conv["inbox"], im.reaction_body(
-            conv_id, conv["short_id"], msg_type, client_id, emoji, self._own_user_id, remove))
+            conv_id, conv["short_id"], server_id, client_id, emoji, self._own_user_id, remove))
 
     async def send_reaction(self, conv_id: str = "", msg_type: int = 0, sender_id: str = "",
                             emoji: str = "❤️", short_id: int = 0, *, msg: dict | None = None):
