@@ -9,7 +9,8 @@ import urllib.parse
 import uuid
 
 from . import http
-from .pb import Message, f_bytes, f_kv, f_str, f_varint, parse
+from .bubbles import bubble_id
+from .pb import Message, f_bytes, f_double, f_kv, f_str, f_varint, parse
 from .signer_client import UA, sign_ws
 
 IM_API = "https://im-api-sg.tiktok.com"
@@ -416,9 +417,9 @@ def gif_body(conv_id: str, short_id: int, url: str, width: int, height: int, cli
     }, 5, client_id) + f_kv(5, "a:src", "tenor")
 
 
-def card_body(conv_id: str, short_id: int, text: str, title: str, signature: str, client_id: str) -> bytes:
+def card_body(conv_id: str, short_id: int, text: str, title: str, signature: str, design: str, client_id: str) -> bytes:
     lines = ((1, "You sent a greeting card"), (2, "sent a greeting card"), (3, "[card]"), (7, "sent a greeting card"))
-    card = (f_bytes(2, f_str(1, text) + f_str(2, title) + f_str(3, signature) + f_varint(4, 1) + f_str(5, "normal")) +
+    card = (f_bytes(2, f_str(1, text) + f_str(2, title) + f_str(3, signature) + f_varint(4, 1) + f_str(5, design)) +
             f_bytes(101, b"".join(f_bytes(n, f_str(1, t)) for n, t in lines)) + f_bytes(200, f_bytes(1, f_str(1, ""))))
     return _send_body(conv_id, short_id, "", 1814, client_id) + f_bytes(13, f_bytes(15, card)) + f_str(14, "greeting_card")
 
@@ -451,10 +452,47 @@ def invite_body(conv_id: str, short_id: int, invite: dict, inviter: str, client_
     }, 1033, client_id)
 
 
+def bubble_field(bubble: str | int | None) -> bytes:
+    return f_bytes(19, f_bytes(7, f_varint(1, bubble_id(bubble)))) if bubble else b""
+
+
+def comment_body(conv_id: str, short_id: int, video_id: str, comment_id: str, client_id: str) -> bytes:
+    return _send_body(conv_id, short_id, {"aweme_id": video_id, "comment_id": comment_id}, 40, client_id)
+
+
+def pet_invite_body(conv_id: str, short_id: int, client_id: str) -> bytes:
+    scene = "streak_group_pet_egg_invitation"
+    page = "aweme://roma_redirect/?spark_page=im_group_chat_streak_pet_invitation"
+    data = '{"bizData":{"status":"PENDING","hasExpired":"0","type":"hatch"}}'
+    card = (f_str(1, scene) + f_str(2, page) + f_str(3, "streak_pet") + f_str(4, "tiktok_social") + f_str(5, str(uuid.uuid4())) +
+            f_varint(6, 190) + f_varint(7, 180) + f_varint(8, 10001) + f_str(9, data))
+    lines = ((1, "You sent a Streak Pet invitation"), (2, "sent a Streak Pet invitation"), (3, "[Streak Pet]"))
+    keys = (("quote_preview", "dm_quotedReply_streakPet"), ("sender_preview", "dm_streaks_groupChat_inbox_growPetTogether"),
+            ("receiver_preview", "dm_streaks_groupChat_inbox_receiver_growPetTogether"))
+    body = (f_bytes(1, card) + f_bytes(11, b"".join(f_bytes(n, f_str(1, t)) for n, t in lines)) +
+            f_bytes(201, f_bytes(1, b"".join(f_kv(2, k, v) for k, v in keys))))
+    return _send_body(conv_id, short_id, "", 2000, client_id) + f_bytes(13, f_bytes(101, body)) + f_str(14, scene)
+
+
+def banner_body(conv_id: str, short_id: int, title: str, subtitle: str, images: list[str], collection_id: str, client_id: str) -> bytes:
+    link = f"aweme://collection/detail?collection_id={collection_id}&enter_from=chat"
+    texts = f_bytes(1, f_varint(7, 0)) + f_bytes(2, f_str(1, title)) + f_bytes(3, f_str(1, subtitle))
+    pictures = b"".join(f_bytes(2, f_str(1, "") + f_varint(2, 0) + f_bytes(3, f_str(1, uri) + f_varint(7, 0)) +
+                                f_bytes(5, f_str(3, ""))) for uri in images)
+    args = {"title_args": title, "subtitle_args": subtitle, "quote_preview_args": title,
+            "sender_preview_args": title, "receiver_preview_args": title}
+    keys = {**dict.fromkeys(("title", "subtitle", "quote_preview", "sender_preview", "receiver_preview"), ""),
+            **{k: json.dumps([v], ensure_ascii=False) for k, v in args.items()}}
+    card = (f_bytes(1, texts) + pictures + f_bytes(3, f_str(1, link) + f_varint(2, 0) + f_str(3, "")) +
+            f_bytes(4, b"".join(f_bytes(n, f_str(1, title)) for n in (1, 2, 3))) +
+            f_bytes(200, f_bytes(1, f_str(1, collection_id) + b"".join(f_kv(2, k, v) for k, v in keys.items()))))
+    return _send_body(conv_id, short_id, "", 1801, client_id) + f_bytes(13, f_bytes(2, card)) + f_str(14, "collection")
+
+
 def music_body(conv_id: str, short_id: int, music: dict, client_id: str) -> bytes:
     title = music.get("title", "")
     return _send_body(conv_id, short_id, {
-        "music_id": str(music["id"]), "title": title, "user_count": 0, "cover_url": [],
+        "music_id": str(music["id"]), "title": title, "user_count": int(music.get("videoCount") or 0), "cover_url": [],
         "music_cover": _image(music.get("coverMedium", "")), "push_detail": title,
     }, 22, client_id)
 
@@ -496,6 +534,15 @@ def group_info_body(conv_id: str, short_id: int, name: str | None = None, descri
     if description is not None:
         body += f_str(5, description) + f_varint(9, 1)
     return body
+
+
+def background_body(conv_id: str, short_id: int, own_uid: str, photo: dict | None) -> bytes:
+    now, field = int(time.time() * 1_000_000), b""
+    if photo:
+        picture = (f_str(2, photo["uri"]) + f_double(5, 1) + f_double(6, 0.5) + f_double(7, 0.5) +
+                   f_double(8, photo["width"]) + f_double(9, photo["height"]) + f_str(10, photo["key"]))
+        field = f_bytes(1, f_bytes(3, f_varint(1, 2) + f_bytes(2, picture) + f_varint(3, int(own_uid)) + f_varint(4, now) + f_varint(5, 2)))
+    return _target(conv_id, short_id) + f_bytes(14, f_bytes(1, f_varint(1, 3) + f_bytes(2, field) + f_varint(3, now)))
 
 
 def create_body(uids: list[str], conv_type: int) -> bytes:

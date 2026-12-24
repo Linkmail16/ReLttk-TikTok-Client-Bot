@@ -128,6 +128,7 @@ async def on_message(bot, msg):
 | `on_typing(bot, event)` | Someone starts or stops typing (`conv_id`, `sender_id`, `typing`, and `users` with everyone typing) |
 | `on_read(bot, event)` | Someone reads the chat (`conv_id`, `sender_id`, `index`) |
 | `on_call(bot, msg)` | A call ends, whether someone called the bot or its account called them (`msg["own"]`). See [below](#calls) |
+| `on_card_opened(bot, event)` | Someone opens a [card](#cards) of the bot (`conv_id`, `server_id`, `message`, and `sender_id` if it is known) |
 | `on_streak(bot, streak)` | A streak grows, is about to end or is lost |
 | `on_streak_expiring(bot, streak)` | A streak nobody kept today has 3 h left, and again in the last hour |
 
@@ -141,6 +142,63 @@ async def on_message(bot, msg):
 ```
 
 `msg["mentions"]` has the ids of everyone tagged and `msg["mentions_all"]` is `True` for @everyone. To tag people, write `@name` in the text and pass `mentions={name: user_id}`; the id `"0"` tags the whole group.
+
+### Cards
+
+A greeting card arrives closed, with a button to open it and another to answer it:
+
+```python
+async def on_message(bot, msg):
+    if msg["text"] == "/letter":
+        answer = await bot.ask_card(msg["conv_id"], "What would you like for Christmas?", title="Ho ho ho",
+                                    signature="the bot", design="christmas", sender_id=msg["sender_id"])
+        if answer:
+            await bot.send_message(text=f"noted: {answer['greeting_card_text']}", msg=answer)
+
+async def on_card_opened(bot, event):
+    print("somebody opened", event["server_id"])
+```
+
+`design` can be `normal`, `christmas`, `newyear`, `valentines` or `ramadan`. `send_card` sends one without waiting for an answer. In a group TikTok says that the card was opened but not by whom, unless it was a whisper to a single person.
+
+### Bubbles, banners and backgrounds
+
+```python
+await bot.send_message(conv_id, "hello!", bubble="hungry frog")
+await bot.send_banner(conv_id, "Bot menu", "type /menu to start", ["7123456789", "@username", "7123456780"])
+await bot.set_background(conv_id, "photo.jpg")    # None removes it
+```
+
+- **Bubbles**: `bot.get_bubbles()` lists the ones the bot knows by name, with their id and whether they have expired. Expired ones can still be used, and so can any other id: `msg["bubble"]` has the one of each received message
+- **Banners**: a small card with a title, a subtitle and, if you want, three pictures: video ids, usernames or addresses of TikTok pictures. It is TikTok's card for sharing a collection, so tapping it opens the one in `collection_id`. Without it, TikTok says the collection isn't available
+- **Backgrounds**: everyone in the chat sees the change and who made it. `conv["background"]` says who set the current one and when, but the picture can't be downloaded
+
+### Build your own messages
+
+`generate_message` turns a short description into the exact structure TikTok expects, and `relay_message` sends it. If you know Baileys, they are its `generateWAMessageFromContent` and `relayMessage`:
+
+```python
+await bot.relay_message(conv_id, {"card": "happy birthday!", "title": "Ann", "design": "christmas"})
+await bot.relay_message(conv_id, {"text": "hi!", "quote": msg})
+```
+
+The description has one of `text`, `card`, `poll`, `gif`, `sticker`, `video`, `profile`, `music`, `live`, `invite`, `photo` or `video_file`, plus its options.
+
+You can also write the structure by hand. What is wrong or missing gets fixed, and `fixes` says what changed:
+
+```python
+message = await bot.generate_message({"type": 1, "proto": {15: {2: {1: "happy birthday!"}}}})
+message["type"], message["scene"]    # 1814, "greeting_card"
+message["fixes"]                     # ["type: 1 changed to 1814", "scene: greeting_card added", ...]
+
+message["proto"][15][2][5] = "newyear"    # change anything before sending it
+await bot.relay_message(conv_id, message)
+```
+
+- `type` is the number of the message type or its name, `content` the JSON, `proto` the protobuf fields by number and `scene` the label some types need
+- When something can't be guessed, like a card without text, it raises `ValueError` saying which field is missing
+- Fixing only works with the types above. `photo`, `video_file`, `sticker` and `invite` only get basic checks when written by hand, and other types go as they are
+- Types that are known not to work are refused. `check=False` skips all the checks, to experiment
 
 ### Whispers
 
@@ -253,7 +311,7 @@ const ws = new WebSocket(`ws://127.0.0.1:3102/api/events?token=${token}&events=m
 ws.onmessage = (e) => console.log(JSON.parse(e.data));
 ```
 
-Events: `status`, `message`, `sent`, `reaction`, `delete`, `group_event`, `poll_vote`, `pin`, `typing`, `read`, `streak`, `streak_expiring`, `call`, `log`. Leave `events` out to get all of them.
+Events: `status`, `message`, `sent`, `reaction`, `delete`, `group_event`, `poll_vote`, `pin`, `typing`, `read`, `streak`, `streak_expiring`, `call`, `card_opened`, `log`. Leave `events` out to get all of them.
 
 <details>
 <summary><b>Endpoints</b></summary>
@@ -283,20 +341,22 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `POST /api/conversations/join-requests` | `request_id`, `value` (`false` to deny) |
 | `POST /api/conversations/join-approval` | `conv_id`, `value` |
 | `POST /api/conversations/edit` | `conv_id`, `name`, `description` (groups) |
+| `POST /api/conversations/background` | `conv_id` in the query and the photo as the body, or `remove=true` without a body |
 | `POST /api/conversations/accept` · `/read` | `conv_id` |
 | `POST /api/conversations/pin` · `/mute` · `/typing` | `conv_id`, `value` (default `true`) |
 | `GET /api/streaks` | |
+| `GET /api/bubbles` | |
 | `GET /api/messages` | Local cache: `conv_id`, `limit` |
 | `GET /api/messages/history` | `conv_id`, `count`, `cursor` (use `next_cursor` to go back) |
 | `GET /api/messages/download` | `id` |
-| `POST /api/messages/send` | `conv_id` and one of `text`, `video_id`, `video_url`, `profile`, `live` (username), `gif` (address), `music` (id), `card` (text, with `title` and `signature`), `sticker` (id of a cached sticker message, or its `sticker_card`), `invite` (group link), `poll` (question, with `options`, `multiple` and `hours`; only visual for now, votes don't count); `visible_to` or `hidden_from` (user ids) for whispers in groups; `reply_to` and `mentions` (`{name: user id}`) with `text` |
+| `POST /api/messages/send` | `conv_id` and one of `text`, `video_id`, `video_url`, `profile`, `live` (username), `gif` (address), `music` (id), `card` (text, with `title`, `signature` and `design`), `sticker` (id of a cached sticker message, or its `sticker_card`), `invite` (group link), `poll` (question, with `options`, `multiple` and `hours`; only visual for now, votes don't count), `message` (a [message built by hand](#build-your-own-messages), with `check`; the answer says the `fixes`), `comment` (`{video_id, comment_id}`), `banner` (title, with `subtitle`, `images` and `collection_id`), `pet_invite` (`true`); `bubble` with `text`; `visible_to` or `hidden_from` (user ids) for whispers in groups; `reply_to` and `mentions` (`{name: user id}`) with `text` |
 | `POST /api/messages/photo` · `/video` | `conv_id` in the query and the file as the body |
 | `POST /api/messages/react` | `id`, `emoji`, `remove` |
 | `POST /api/messages/delete` | `id`, `everyone` |
 | `GET /api/messages/pinned` | `conv_id` |
 | `GET /api/messages/readers` | `id` |
 | `POST /api/messages/pin` | `conv_id`, `id`, `value` (`false` to unpin) |
-| `GET /api/users/{user_id}` · `/avatar` | |
+| `GET /api/users/{user_id}` · `/avatar` · `/last_seen` | |
 | `POST /api/users/{user_id}/block` | `value` (`false` to unblock) |
 | `GET /api/profiles/{username}` · `/api/items/{id}` · `/api/music/{id}` | |
 | `GET /api/profiles/{username}/videos` · `/api/items/{id}/comments` | `count`, up to 200 |
@@ -343,10 +403,14 @@ await bot.send_video_file(conv_id, "clip.mp4")         # your own video
 await bot.send_gif(conv_id, "https://media.tenor.com/...webp")
 await bot.send_music(conv_id, "7016547803243022337")   # share a sound
 await bot.send_live(conv_id, "username")               # share someone's LIVE
-await bot.send_card(conv_id, "happy birthday!", title="Ann", signature="Botty")   # greeting card, people can answer it with another
+await bot.send_card(conv_id, "happy birthday!", title="Ann", signature="Botty", design="christmas")   # see Cards
 await bot.send_sticker(conv_id, msg)                    # a sticker the bot got, or its msg["sticker_card"] saved before
+await bot.send_comment(conv_id, "7123456789", comments[0]["id"])   # share a comment of a video, see get_comments
+await bot.send_banner(conv_id, "Bot menu", "type /menu")   # see Bubbles, banners and backgrounds
+await bot.send_pet_invite(conv_id)                      # invitation to raise a Streak Pet, one at a time per chat
 await bot.send_group_invite(conv_id, "https://tiktok.me/group/...")   # or a received msg["group_invite"]
 await bot.send_poll(conv_id, "lunch?", ["pizza", "sushi"], multiple=False, hours=24)   # only visual for now, see below
+await bot.relay_message(conv_id, {"card": "hi"})       # any message from its structure, see Build your own messages
 await bot.delete_message(msg=msg)                      # delete for me, anyone's message
 await bot.delete_message_everyone(conv_id, server_id)  # unsend the bot's own message, up to 24 h
 
@@ -363,6 +427,7 @@ readers = await bot.get_readers(bot.get_message(client_id))   # ids of who has r
 
 # users and content
 user = await bot.get_user(msg["sender_id"])            # user["unique_id"], user["nick_name"]
+seen = bot.last_seen(user_id)                          # last time the bot saw them do something in a chat: time (ms), conv_id, action. None if never
 info = await bot.get_profile("username")               # info["user"], info["stats"]
 found = await bot.search_users("keyword")
 following = await bot.get_following()                  # follow_status 2 = friends
@@ -467,7 +532,7 @@ parsed = bot._proto_to_dict(raw)
 | `sticker_card` | What `send_sticker` needs to send that sticker again |
 | `visible_to`, `hidden_from` | User ids, in [whispers](#whispers) |
 | `group_invite` | `{"invite_id", "conv_id", "name", "member_count", "avatar", "inviter"}` |
-| `greeting_card_text`, `greeting_card_title`, `greeting_card_signature` | Greeting card |
+| `greeting_card_text`, `greeting_card_title`, `greeting_card_signature`, `greeting_card_design` | Greeting card |
 | `voice_duration` | Voice note length. TikTok doesn't give the audio to the web client |
 | `call_status`, `call_duration` | `ended`, `missed` (someone called and nobody answered), `cancelled` (the bot's account hung up before the answer) or `interrupted`, and seconds. It arrives when the call is over, not while it rings |
 | `poll` | `{"id", "question", "options", "ends_at"}` |

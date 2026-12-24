@@ -814,6 +814,150 @@ def test_subtitles_and_blocks(online, monkeypatch):
     assert run(online.blocked_me(7)) is True and run(online.blocked_me("8")) is False
 
 
+def test_opened_cards(online):
+    seen = []
+
+    async def on_card_opened(b, event):
+        seen.append((event["server_id"], event["sender_id"], (event["message"] or {}).get("greeting_card_text")))
+    online._plugins = {"p": types.SimpleNamespace(on_card_opened=on_card_opened)}
+
+    def card(server_id, conv, **ext):
+        return push(body(ctype=1814, conv=conv, sender=100, server_id=server_id, ext=ext,
+                         tail=pb.f_bytes(20, pb.f_bytes(15, pb.f_bytes(2, f_str(1, "hi"))))))
+
+    def notice(server_id, target, conv, sender=100, **ext):
+        return push(body({"tips": "opened", "target_message_id": target}, ctype=1, conv=conv, sender=sender, server_id=server_id,
+                         ext={"s:visible": "100", **ext}, tail=f_str(21, "greeting_card_inline")))
+    receive(online, card(1, PRIVATE), card(2, GROUP), card(3, GROUP, **{"s:visible": "300,100"}),
+            notice(11, "1", PRIVATE), notice(11, "1", PRIVATE), notice(12, "2", GROUP), notice(13, "3", GROUP),
+            notice(14, "2", GROUP, sender=200), notice(15, "2", GROUP, **{"s:visible": "300"}))
+    assert sorted(seen) == [("1", "200", "hi"), ("2", "", "hi"), ("3", "300", "hi")]
+    assert [e for e, _ in online.events].count("card_opened") == 3
+
+
+def test_last_seen(online):
+    assert online.last_seen("200") is None
+    receive(online, push(body({"text": "hi"}, server_id=1)))
+    first = online.last_seen("200")
+    assert (first["conv_id"], first["action"]) == (PRIVATE, "message")
+    receive(online, frame(501, f_str(1, GROUP) + f_varint(3, 9) + f_varint(5, 200)),
+            frame(501, f_str(1, GROUP) + f_varint(3, 9) + f_varint(5, 100)))
+    read = online.last_seen(200)
+    assert (read["conv_id"], read["action"]) == (GROUP, "read") and read["time"] > first["time"]
+    receive(online, push(body({"text": "old"}, server_id=2)))
+    assert online.last_seen("200") == read
+    assert online.last_seen("100") is None
+
+
+def test_last_seen_from_saved_messages(online):
+    def stored(sender, kind, ts):
+        msg = mod("core.messages").parse_message(body({"text": "hi"}, sender=sender, server_id=ts), "100")
+        online._store_msg({**msg, "kind": kind, "time": ts})
+    stored(300, "text", 5)
+    stored(300, "group_event", 9)
+    stored(100, "text", 7)
+    assert online.last_seen("100") is None
+    assert online.last_seen("300") == {"user_id": "300", "time": 5, "conv_id": PRIVATE, "action": "message"}
+
+
+def test_ask_card(online):
+    async def go():
+        ask = asyncio.create_task(online.ask_card(GROUP, "name?", design="valentines", sender_id="200", timeout=1))
+        while not online._waiting:
+            await asyncio.sleep(0.01)
+        assert online.websocket.sent[-1].msg(8, 100).msg(13, 15, 2).str(5) == "valentines"
+        answer = pb.f_bytes(20, pb.f_bytes(15, pb.f_bytes(2, f_str(1, "Ann"))))
+        for frame_ in (push(body({"text": "hello"}, conv=GROUP, server_id=1)), push(body(ctype=1814, conv=GROUP, sender=300, tail=answer, server_id=2)),
+                       push(body(ctype=1814, conv=GROUP, tail=answer, server_id=3))):
+            online._handle_frame(frame_)
+        return await ask
+    answer = run(go())
+    assert (answer["server_id"], answer["greeting_card_text"]) == ("3", "Ann")
+
+
+def test_relay_message(online, monkeypatch):
+    monkeypatch.setattr(api, "get_item_detail", lambda item_id, ck: {"itemInfo": {"itemStruct": {"id": item_id, "author": {"id": "9", "uniqueId": "ann"}}}})
+    server_id, _ = run(online.relay_message(GROUP, {"proto": {15: {2: "hi"}}}, visible_to=["200"]))
+    sent = online.websocket.sent[-1].msg(8, 100)
+    assert server_id == SERVER_ID and (sent.int(6), sent.str(14), sent.msg(13, 15, 2).str(1)) == (1814, "greeting_card", "hi")
+    assert sent.ints(15) == [200, 100] and sent.int(3) == SHORT
+
+    for content in ({"type": 800, "content": {"itemId": "71"}}, {"video": "71"}):
+        run(online.relay_message(GROUP, content))
+        content = json.loads(online.websocket.sent[-1].msg(8, 100).str(4))
+        assert (content["itemId"], content["uid"], content["content_name"]) == ("71", "9", "ann")
+
+    msg = mod("core.messages").parse_message(body({"text": "question"}), "100")
+    assert run(online.generate_message({"text": "answer", "quote": msg}))["reference"][1] == SERVER_ID
+
+
+def test_relay_message_without_checks(online):
+    run(online.relay_message(GROUP, {"type": 2000, "proto": {"1": "a"}}, check=False))
+    sent = online.websocket.sent[-1].msg(8, 100)
+    assert (sent.int(6), sent.str(14), sent.msg(13).str(1)) == (2000, "", "a")
+    count = len(online.websocket.sent)
+    for bad in ({"proto": {1: "a"}}, {"type": 7, "proto": {1: 1.5}}):
+        with pytest.raises(ValueError):
+            run(online.relay_message(GROUP, bad, check=False))
+    assert len(online.websocket.sent) == count
+
+
+def test_bubble(online):
+    run(online.send_message(GROUP, "hi", bubble="mexico", visible_to=["200"]))
+    sent = online.websocket.sent[-1].msg(8, 100)
+    assert sent.msg(19, 7).int(1) == 7633319497956332033 and sent.ints(15) == [200, 100]
+    run(online.relay_message(GROUP, "hi", bubble=5))
+    assert online.websocket.sent[-1].msg(8, 100).msg(19, 7).int(1) == 5
+    count = len(online.websocket.sent)
+    with pytest.raises(ValueError, match="unknown bubble"):
+        run(online.send_message(GROUP, "hi", bubble="nope"))
+    assert len(online.websocket.sent) == count and online.get_bubbles()[0]["id"]
+
+
+def test_comment_pet_and_banner(online, monkeypatch):
+    def last():
+        return online.websocket.sent[-1].msg(8, 100)
+    run(online.send_comment(GROUP, 71, 72))
+    assert last().int(6) == 40 and json.loads(last().str(4)) == {"aweme_id": "71", "comment_id": "72"}
+    run(online.send_pet_invite(GROUP))
+    assert last().int(6) == 2000 and last().str(14) == last().msg(13, 101, 1).str(1) == "streak_group_pet_egg_invitation"
+
+    cover = "https://p16.tiktokcdn.com/tos-x-p-0068/%s~tplv-origin.image?x=1"
+    monkeypatch.setattr(api, "get_item_detail", lambda item_id, ck: {"itemInfo": {"itemStruct": {"id": item_id, "video": {"cover": cover % "a"}}}})
+    monkeypatch.setattr(api, "get_profile", lambda name, ck: {"user": {"avatarLarger": cover % name}})
+    run(online.send_banner(GROUP, "Menu", "type /menu", ["71", "@ann", cover % "c"], "55"))
+    card = last().msg(13, 2)
+    assert (last().int(6), last().str(14), card.msg(1, 2).str(1), card.msg(1, 3).str(1)) == (1801, "collection", "Menu", "type /menu")
+    assert [pb.parse(p).msg(3).str(1) for p in card.all(2)] == ["tos-x-p-0068/a", "tos-x-p-0068/ann", "tos-x-p-0068/c"]
+    assert "collection_id=55&" in card.msg(3).str(1) and card.msg(200, 1).kv(2)["title_args"] == '["Menu"]'
+    run(online.send_banner(GROUP, "Menu"))
+    assert not last().msg(13, 2).all(2)
+    for args in ((" ",), ("a", "", ["71"]), ("a", "", "abc"), ("a", "", ["1", "2", "https://a.b/c.png"]), ("a", "", None, "x")):
+        with pytest.raises(ValueError):
+            run(online.send_banner(GROUP, *args))
+
+
+def test_background(online, monkeypatch):
+    monkeypatch.setattr(mod("core.upload"), "upload_photo", lambda data, ck: {"uri": "tos/a", "key": "ab", "width": 720, "height": 1280, "size": 3})
+    sent = []
+
+    async def request(cmd, conv, inner, timeout=10):
+        sent.append((cmd, pb.parse(inner)))
+        return pb.parse(f_varint(2, answer))
+    monkeypatch.setattr(online, "_ws_request", request)
+    answer = 0
+    run(online.set_background(GROUP, b"jpg"))
+    run(online.set_background(GROUP, None))
+    (cmd, put), (_, removed) = sent
+    ext = pb.parse(put.msg(14, 1).bytes(2))
+    assert cmd == im.CMD_GROUP_INFO and put.msg(14, 1).int(1) == 3 and ext.msg(1, 3, 2).str(2) == "tos/a"
+    assert im.parse_background(ext)["set_by"] == "100"
+    assert removed.msg(14, 1).int(1) == 3 and removed.msg(14, 1).bytes(2) == b""
+    answer = 7
+    with pytest.raises(im.ImError):
+        run(online.set_background(GROUP, None))
+
+
 def test_send_poll(online):
     run(online.send_poll(GROUP, "lunch?", ["pizza", "sushi"], multiple=True, hours=2))
     sent = online.websocket.sent[-1].msg(8, 100)

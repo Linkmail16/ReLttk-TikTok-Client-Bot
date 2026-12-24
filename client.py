@@ -19,7 +19,7 @@ from websockets.exceptions import ConnectionClosed
 
 from . import config, console
 from . import log as _log
-from .core import api, http, im, media, messages, upload
+from .core import api, bubbles, builder, http, im, media, messages, upload
 from .core.signer_client import UA
 
 _WS_HEADERS_KW = "additional_headers" if tuple(int(x) for x in websockets.__version__.split(".")[:2]) >= (14, 0) else "extra_headers"
@@ -27,6 +27,8 @@ _USER_CACHE_TTL = 60
 _CACHE_LIMIT = 1000
 _DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "messages.db")
 _FALLBACK_SHORT_ID = 7305620471088775430
+_SEEN_EVENTS = ("message", "reaction", "delete", "poll_vote", "card_opened", "read", "typing")
+_NOT_ACTIVITY = ("group_event", "system")
 
 
 class _BotRestart(Exception): pass
@@ -101,6 +103,8 @@ class LttkClient:
             self._listeners.remove(callback)
 
     def _emit(self, event: str, data: dict):
+        if event in _SEEN_EVENTS and data.get("kind") not in _NOT_ACTIVITY:
+            self._saw(data["sender_id"], data["conv_id"], event, data.get("time"))
         for callback in list(self._listeners):
             try:
                 callback(event, data)
@@ -196,6 +200,8 @@ class LttkClient:
             db.execute("DROP TABLE old_messages")
         for name, column in (("idx_conv", "conv_id, ts"), ("idx_client", "client_id"), ("idx_index", "msg_index")):
             db.execute(f"CREATE INDEX IF NOT EXISTS {name} ON messages({column})")
+        db.execute("CREATE TABLE IF NOT EXISTS last_seen (account TEXT, user_id TEXT, ts INTEGER, conv_id TEXT, action TEXT, "
+                   "PRIMARY KEY (account, user_id))")
         db.commit()
         self._claim_old_messages()
 
@@ -248,6 +254,33 @@ class LttkClient:
             f"SELECT data FROM messages WHERE account = ? {where} ORDER BY ts DESC LIMIT ?",
             (self._own_user_id, *args, limit)).fetchall()
         return [json.loads(r[0]) for r in rows]
+
+    def _saw(self, user_id: str, conv_id: str, action: str, ts: int | None = None):
+        if user_id in ("", "0", self._own_user_id):
+            return
+        try:
+            self._msg_db.execute(
+                "INSERT INTO last_seen VALUES (?,?,?,?,?) ON CONFLICT(account, user_id) DO UPDATE SET"
+                " ts = excluded.ts, conv_id = excluded.conv_id, action = excluded.action WHERE excluded.ts >= ts",
+                (self._own_user_id, user_id, ts or int(time.time() * 1000), conv_id, action))
+            self._msg_db.commit()
+        except (sqlite3.Error, OverflowError) as e:
+            self._msg_db.rollback()
+            _log.warn("lttk", f"couldn't save when a user was last seen: {e}")
+
+    def last_seen(self, user_id: str) -> dict | None:
+        who = self._own_user_id, str(user_id)
+        if who[0] == who[1]:
+            return None
+        found = self._msg_db.execute(
+            "SELECT ts, conv_id, action FROM last_seen WHERE account = ? AND user_id = ?", who).fetchall()
+        cached = self._msg_db.execute(
+            "SELECT ts, conv_id, data FROM messages WHERE account = ? AND sender_id = ? ORDER BY ts DESC LIMIT 20", who).fetchall()
+        found += [(ts, conv_id, "message") for ts, conv_id, data in cached if json.loads(data)["kind"] not in _NOT_ACTIVITY]
+        if not found:
+            return None
+        ts, conv_id, action = max(found, key=lambda row: row[0])
+        return {"user_id": str(user_id), "time": ts, "conv_id": conv_id, "action": action}
 
     def _forget(self, column: str, value: str):
         try:
@@ -458,6 +491,12 @@ class LttkClient:
             raise ValueError("nothing to change")
         conv = await self._group_conv(conv_id)
         r = await self._ws_request(im.CMD_GROUP_INFO, conv, im.group_info_body(conv_id, conv["short_id"], name, description))
+        im.check_result(r, 2, 4, 5)
+
+    async def set_background(self, conv_id: str, photo: bytes | str | os.PathLike | None):
+        conv = await self._conv(conv_id, strict=True)
+        uploaded = await self._upload_photo(photo) if photo is not None else None
+        r = await self._ws_request(im.CMD_GROUP_INFO, conv, im.background_body(conv_id, conv["short_id"], self._own_user_id, uploaded))
         im.check_result(r, 2, 4, 5)
 
     async def set_join_approval(self, conv_id: str, on: bool = True):
@@ -810,8 +849,8 @@ class LttkClient:
             visible = list(dict.fromkeys([*visible, self._own_user_id]))
         return im.visibility(visible, [u for u in hidden if u != self._own_user_id])
 
-    async def _send_content(self, conv_id: str, label: str, build, wait: float, **who) -> tuple[int, str]:
-        audience = self._audience(conv_id, **who)
+    async def _send_content(self, conv_id: str, label: str, build, wait: float, *, bubble: str | int | None = None, **who) -> tuple[int, str]:
+        extra = self._audience(conv_id, **who) + im.bubble_field(bubble)
         conv = await self._conv(conv_id)
         client_id = str(uuid.uuid4())
         seq = im.next_seq()
@@ -824,7 +863,7 @@ class LttkClient:
         while len(self._sent_echo) > _CACHE_LIMIT:
             self._sent_echo.pop(next(iter(self._sent_echo)))
         try:
-            await self._send_frame(im.CMD_SEND, conv["inbox"], build(conv["short_id"], client_id) + audience, seq=seq)
+            await self._send_frame(im.CMD_SEND, conv["inbox"], build(conv["short_id"], client_id) + extra, seq=seq)
             _log.info("send", f"[{conv_id}] {label}")
             self._typing_sent.pop(conv_id, None)
             if wait <= 0:
@@ -877,10 +916,81 @@ class LttkClient:
             "content": msg.get("content", ""), "content_type": msg.get("content_type", 7),
         }
 
-    async def send_video(self, conv_id: str, item_id: str, short_id: int = 0, *, wait: float = 5, **who) -> tuple[int, str]:
+    async def generate_message(self, content: dict | str, *, check: bool = True) -> dict:
+        fixes: list[str] = []
+        kind, value, options = builder.read(content, fixes)
+        if kind == "raw":
+            if check:
+                return await self._complete_video(builder.repair(value, self._own_user_id, fixes))
+            message = builder.plain(value)
+            if message["type"] is None:
+                raise ValueError("without checks the message needs a type")
+            return message
+        find = {"video": self._video_detail, "profile": self._profile_detail, "music": self._music_detail, "live": self._live_detail,
+                "invite": self._invite_detail, "photo": self._upload_photo, "video_file": self._upload_video}.get(kind)
+        if find:
+            value = await find(value)
+        if isinstance(options.get("quote"), dict):
+            options["quote"] = self._quote_of(options["quote"])
+        return builder.build(kind, value, options, self._own_user_id, fixes)
+
+    async def relay_message(self, conv_id: str, message: dict | str, *, check: bool = True, wait: float = 5, **who) -> tuple[int, str]:
+        message = await self.generate_message(message, check=check)
+        if message["fixes"]:
+            _log.info("send", f"[{conv_id}] corrected: {'; '.join(message['fixes'])}")
+        builder.message_body(message, conv_id, 0, "")
+        return await self._send_content(
+            conv_id, f"<message of type {message['type']}>", lambda sid, cid: builder.message_body(message, conv_id, sid, cid), wait, **who)
+
+    async def _complete_video(self, message: dict) -> dict:
+        content = message["content"]
+        if message["type"] != 8 or content["uid"]:
+            return message
+        found = builder.build("video", await self._video_detail(content["itemId"]), {}, self._own_user_id, [])["content"]
+        return {**message, "content": {**content, **found}, "fixes": [*message["fixes"], "content: filled in from the video"]}
+
+    async def _video_detail(self, item_id: str) -> dict:
         detail = await self._run(api.get_item_detail, item_id, self._cookies)
         if not detail.get("itemInfo", {}).get("itemStruct"):
             raise SendError(f"video not available: {item_id}")
+        return detail
+
+    async def _profile_detail(self, username: str) -> dict:
+        return (await self.get_profile(username))["user"]
+
+    async def _music_detail(self, music_id: str) -> dict:
+        detail = await self._run(api.get_music_detail, music_id, self._cookies)
+        info = detail.get("musicInfo") or {}
+        music = info.get("music") or {}
+        if not music.get("id"):
+            raise SendError(f"sound not available: {music_id}")
+        return {**music, "videoCount": (info.get("stats") or {}).get("videoCount", 0)}
+
+    async def _live_detail(self, username: str) -> dict:
+        user = await self._profile_detail(username)
+        if not user.get("roomId"):
+            raise SendError(f"@{user['uniqueId']} is not live")
+        return user
+
+    async def _invite_detail(self, invite: dict | str) -> tuple[dict, str]:
+        if isinstance(invite, str):
+            invite = await self.read_group_link(invite)
+            if not invite["conv_id"]:
+                raise ValueError("this link doesn't say which group it is")
+            if invite["conv_id"] in self._convs:
+                group = await self.get_conversation(invite["conv_id"])
+                invite = {**invite, "name": group["name"], "avatar": group["avatar"], "member_count": group["member_count"]}
+        me = await self.get_user(self._own_user_id) or {}
+        return invite, me.get("nick_name") or me.get("unique_id") or ""
+
+    async def _upload_photo(self, photo: bytes | str | os.PathLike) -> dict:
+        return await self._run(upload.upload_photo, await self._file_bytes(photo), self._cookies)
+
+    async def _upload_video(self, video: bytes | str | os.PathLike) -> dict:
+        return await self._run(upload.upload_video, await self._file_bytes(video), self._cookies)
+
+    async def send_video(self, conv_id: str, item_id: str, short_id: int = 0, *, wait: float = 5, **who) -> tuple[int, str]:
+        detail = await self._video_detail(item_id)
         return await self._send_content(
             conv_id, f"<video {item_id}>", lambda sid, cid: im.video_body(conv_id, sid, detail, cid), wait, **who)
 
@@ -888,7 +998,7 @@ class LttkClient:
         return await self.send_video(conv_id, await self._run(api.item_id_of, url), wait=wait, **who)
 
     async def send_profile(self, conv_id: str, username: str, *, wait: float = 5, **who) -> tuple[int, str]:
-        user = (await self.get_profile(username))["user"]
+        user = await self._profile_detail(username)
         return await self._send_content(
             conv_id, f"<profile @{user['uniqueId']}>", lambda sid, cid: im.profile_body(conv_id, sid, user, cid), wait, **who)
 
@@ -899,12 +1009,12 @@ class LttkClient:
         return bytes(source)
 
     async def send_photo(self, conv_id: str, photo: bytes | str | os.PathLike, *, wait: float = 10, **who) -> tuple[int, str]:
-        uploaded = await self._run(upload.upload_photo, await self._file_bytes(photo), self._cookies)
+        uploaded = await self._upload_photo(photo)
         return await self._send_content(
             conv_id, "<photo>", lambda sid, cid: upload.photo_body(conv_id, sid, uploaded, cid), wait, **who)
 
     async def send_video_file(self, conv_id: str, video: bytes | str | os.PathLike, *, wait: float = 15, **who) -> tuple[int, str]:
-        uploaded = await self._run(upload.upload_video, await self._file_bytes(video), self._cookies)
+        uploaded = await self._upload_video(video)
         return await self._send_content(
             conv_id, "<video>", lambda sid, cid: upload.video_body(conv_id, sid, uploaded, cid), wait, **who)
 
@@ -916,11 +1026,53 @@ class LttkClient:
             conv_id, "<gif>", lambda sid, cid: im.gif_body(conv_id, sid, url, width, height, cid), wait, **who)
 
     async def send_card(self, conv_id: str, text: str, title: str = "", signature: str = "",
-                        *, wait: float = 5, **who) -> tuple[int, str]:
+                        *, design: str = "normal", wait: float = 5, **who) -> tuple[int, str]:
         if not text:
             raise ValueError("the card needs a text")
         return await self._send_content(
-            conv_id, f"<card {text!r}>", lambda sid, cid: im.card_body(conv_id, sid, text, title, signature, cid), wait, **who)
+            conv_id, f"<card {text!r}>", lambda sid, cid: im.card_body(conv_id, sid, text, title, signature, design, cid), wait, **who)
+
+    async def ask_card(self, conv_id: str, text: str, title: str = "", signature: str = "", *, sender_id: str = "",
+                       timeout: float | None = 300, **kwargs) -> dict | None:
+        await self.send_card(conv_id, text, title, signature, **kwargs)
+        return await self.wait_for_message(conv_id, sender_id=sender_id, check=lambda m: m["kind"] == "card", timeout=timeout)
+
+    async def send_comment(self, conv_id: str, video_id: str, comment_id: str, *, wait: float = 5, **who) -> tuple[int, str]:
+        return await self._send_content(
+            conv_id, f"<comment {comment_id}>",
+            lambda sid, cid: im.comment_body(conv_id, sid, str(video_id), str(comment_id), cid), wait, **who)
+
+    async def send_pet_invite(self, conv_id: str, *, wait: float = 5, **who) -> tuple[int, str]:
+        return await self._send_content(
+            conv_id, "<streak pet invitation>", lambda sid, cid: im.pet_invite_body(conv_id, sid, cid), wait, **who)
+
+    async def send_banner(self, conv_id: str, title: str, subtitle: str = "", images: list[str] | None = None,
+                          collection_id: str = "1", *, wait: float = 5, **who) -> tuple[int, str]:
+        if not title.strip():
+            raise ValueError("the banner needs a title")
+        if not str(collection_id).isdecimal():
+            raise ValueError("collection_id must be a number")
+        if images and (isinstance(images, str) or len(images) != 3):
+            raise ValueError("the banner takes three images or none")
+        uris = await asyncio.gather(*(self._image_uri(str(i)) for i in images or []))
+        return await self._send_content(
+            conv_id, f"<banner {title!r}>",
+            lambda sid, cid: im.banner_body(conv_id, sid, title, subtitle, uris, str(collection_id), cid), wait, **who)
+
+    async def _image_uri(self, image: str) -> str:
+        if image.isdecimal():
+            item = (await self._video_detail(image))["itemInfo"]["itemStruct"]
+            image = (item.get("video") or {}).get("cover") or ""
+        elif image.startswith("@"):
+            image = (await self._profile_detail(image[1:])).get("avatarLarger") or ""
+        found = re.search(r"/(tos-[^/?]+/[^~?]+)", image)
+        if not found:
+            raise ValueError("each image must be a video id, a @username or the address of a TikTok picture")
+        return found.group(1)
+
+    @staticmethod
+    def get_bubbles() -> list[dict]:
+        return bubbles.bubble_list()
 
     async def send_sticker(self, conv_id: str, sticker: dict | str, *, wait: float = 5, **who) -> tuple[int, str]:
         card = sticker.get("sticker_card", "") if isinstance(sticker, dict) else sticker
@@ -930,15 +1082,7 @@ class LttkClient:
             conv_id, "<sticker>", lambda sid, cid: im.sticker_body(conv_id, sid, card, cid), wait, **who)
 
     async def send_group_invite(self, conv_id: str, invite: dict | str, *, wait: float = 5, **who) -> tuple[int, str]:
-        if isinstance(invite, str):
-            invite = await self.read_group_link(invite)
-            if not invite["conv_id"]:
-                raise ValueError("this link doesn't say which group it is")
-            if invite["conv_id"] in self._convs:
-                group = await self.get_conversation(invite["conv_id"])
-                invite = {**invite, "name": group["name"], "avatar": group["avatar"], "member_count": group["member_count"]}
-        me = await self.get_user(self._own_user_id) or {}
-        inviter = me.get("nick_name") or me.get("unique_id") or ""
+        invite, inviter = await self._invite_detail(invite)
         return await self._send_content(
             conv_id, f"<invitation to {invite['name']}>",
             lambda sid, cid: im.invite_body(conv_id, sid, invite, inviter, cid), wait, **who)
@@ -956,17 +1100,12 @@ class LttkClient:
             lambda sid, cid: im.poll_body(conv_id, sid, question, options, multiple, seconds, self._own_user_id, cid), wait, **who)
 
     async def send_music(self, conv_id: str, music_id: str, *, wait: float = 5, **who) -> tuple[int, str]:
-        detail = await self._run(api.get_music_detail, music_id, self._cookies)
-        music = (detail.get("musicInfo") or {}).get("music") or {}
-        if not music.get("id"):
-            raise SendError(f"sound not available: {music_id}")
+        music = await self._music_detail(music_id)
         return await self._send_content(
             conv_id, f"<sound {music_id}>", lambda sid, cid: im.music_body(conv_id, sid, music, cid), wait, **who)
 
     async def send_live(self, conv_id: str, username: str, *, wait: float = 5, **who) -> tuple[int, str]:
-        user = (await self.get_profile(username))["user"]
-        if not user.get("roomId"):
-            raise SendError(f"@{user['uniqueId']} is not live")
+        user = await self._live_detail(username)
         return await self._send_content(
             conv_id, f"<LIVE of @{user['uniqueId']}>", lambda sid, cid: im.live_body(conv_id, sid, user, cid), wait, **who)
 
@@ -1247,15 +1386,17 @@ class LttkClient:
                 self._last_pin = pin["server_id"], pin["time"]
                 self._spawn(self._dispatch_pin(pin))
             return
+        opened = messages.parse_card_opened(blob, self._own_user_id)
+        if opened:
+            if self._is_new(opened.pop("notice_id")):
+                self._spawn(self._dispatch_card_opened(opened))
+            return
         self._learn_conv(msg, notify.msg(25).int(4))
         if msg["kind"] == "hidden":
             return
         self._store_msg(msg)
-        if msg["server_id"] in self._seen:
+        if not self._is_new(msg["server_id"]):
             return
-        self._seen[msg["server_id"]] = None
-        while len(self._seen) > _CACHE_LIMIT:
-            self._seen.pop(next(iter(self._seen)))
         self._stop_typing(msg["conv_id"], msg["sender_id"])
         if msg["group_event"]:
             self._on_group_event(msg)
@@ -1266,6 +1407,14 @@ class LttkClient:
                 self._spawn(self._dispatch_call(msg))
             return
         self._spawn(self._dispatch(msg))
+
+    def _is_new(self, server_id: str) -> bool:
+        if server_id in self._seen:
+            return False
+        self._seen[server_id] = None
+        while len(self._seen) > _CACHE_LIMIT:
+            self._seen.pop(next(iter(self._seen)))
+        return True
 
     def _on_command(self, msg: dict, blob: bytes):
         try:
@@ -1479,6 +1628,17 @@ class LttkClient:
             return None
         finally:
             self._waiting.remove(entry)
+
+    async def _dispatch_card_opened(self, opened: dict):
+        card = opened["message"] = self.get_message(opened["server_id"])
+        if not opened["sender_id"] and card:
+            others = [u for u in card.get("visible_to") or [] if u != self._own_user_id]
+            opened["sender_id"] = others[0] if len(others) == 1 else ""
+        group = await self.get_group_name(opened["conv_id"]) if opened["is_group"] else ""
+        who = await self._display_name(opened["sender_id"]) if opened["sender_id"] else "someone"
+        _log.msg(datetime.now().strftime("%H:%M:%S"), who, group, "[opened the bot's card]")
+        self._emit("card_opened", opened)
+        await self._call_plugins("on_card_opened", opened)
 
     async def _dispatch_call(self, msg: dict):
         self._emit("call", msg)

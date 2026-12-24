@@ -341,15 +341,15 @@ def test_cards_and_pins(bot):
     calls = []
 
     def record(name, result=None):
-        async def call(*args):
-            calls.append((name, *args))
+        async def call(*args, **kw):
+            calls.append((name, *args, *kw.values()))
             return result
         return call
     bot.send_card, bot.pin_message = record("card", (5, "cid")), record("pin")
     bot.unpin_message, bot.get_pinned_messages = record("unpin"), record("list", [{"text": "hi"}])
 
     async def scenario(server, c):
-        r = await c.post("/api/messages/send", headers=AUTH, json={"conv_id": "7", "card": "enjoy", "title": "Ann"})
+        r = await c.post("/api/messages/send", headers=AUTH, json={"conv_id": "7", "card": "enjoy", "title": "Ann", "design": "newyear"})
         assert (await r.json())["server_id"] == "5"
         for extra in ({}, {"value": False}):
             assert (await c.post("/api/messages/pin", headers=AUTH, json={"conv_id": "7", "id": "9", **extra})).status == 200
@@ -357,4 +357,65 @@ def test_cards_and_pins(bot):
         r = await c.get("/api/messages/pinned?conv_id=7", headers=AUTH)
         assert (await r.json())["messages"] == [{"text": "hi"}]
     serve(bot, scenario)
-    assert calls == [("card", "7", "enjoy", "Ann", ""), ("pin", "7", "9"), ("unpin", "7", "9"), ("list", "7")]
+    assert calls == [("card", "7", "enjoy", "Ann", "", "newyear"), ("pin", "7", "9"), ("unpin", "7", "9"), ("list", "7")]
+
+
+def test_last_seen(bot):
+    bot._saw("200", "7", "read", 5)
+
+    async def scenario(server, c):
+        async def get(uid):
+            return (await (await c.get(f"/api/users/{uid}/last_seen", headers=AUTH)).json())["last_seen"]
+        assert await get(200) == {"user_id": "200", "time": 5, "conv_id": "7", "action": "read"}
+        assert await get(300) is None
+    serve(bot, scenario)
+
+
+def test_send_a_generated_message(bot):
+    sent = []
+
+    async def relay(conv_id, message, check, **who):
+        sent.append((conv_id, message["type"], message["proto"][15][2][1], check, who))
+        return 5, "cid"
+    bot.relay_message = relay
+
+    async def scenario(server, c):
+        async def post(message, **extra):
+            return await c.post("/api/messages/send", headers=AUTH, json={"conv_id": "7", "message": message, **extra})
+        r = await (await post({"proto": {"15": {"2": {"1": "hi"}}}}, visible_to=["200"])).json()
+        assert r["server_id"] == "5" and "type: 1814 added" in r["fixes"]
+        for bad in ("hi", {"photo": "a.jpg"}, {"phto": "a.jpg"}, {"video_file": "a.mp4"}, {"card": ""}, {"type": 2000}):
+            assert (await post(bad)).status == 400
+    serve(bot, scenario)
+    assert sent == [("7", 1814, "hi", False, {"visible_to": ["200"]})]
+
+
+def test_bubbles_banners_and_background(bot):
+    calls = []
+
+    def record(name):
+        async def call(*args, **kw):
+            calls.append((name, args, kw))
+            return 5, "cid"
+        return call
+    bot.send_message, bot.send_comment, bot.send_banner = record("text"), record("comment"), record("banner")
+    bot.send_pet_invite, bot.set_background = record("pet"), record("background")
+
+    async def scenario(server, c):
+        async def send(**data):
+            return (await c.post("/api/messages/send", headers=AUTH, json={"conv_id": "7", **data})).status
+
+        async def background(query, data=None):
+            return (await c.post("/api/conversations/background?" + query, headers=AUTH, data=data)).status
+        assert await send(text="hi", bubble="mexico") == await send(pet_invite=True) == 200
+        assert await send(comment={"video_id": 1, "comment_id": 2}) == await send(banner="Menu", subtitle="b") == 200
+        for bad in ({"card": "hi", "bubble": "mexico"}, {"comment": "1"}, {"comment": {"video_id": 1}}, {"banner": "a", "images": "b"}):
+            assert await send(**bad) == 400
+        assert await background("conv_id=7", b"jpg") == await background("conv_id=7&remove=true") == 200
+        assert await background("conv_id=7") == await background("conv_id=7&remove=true", b"jpg") == 400
+        r = await (await c.get("/api/bubbles", headers=AUTH)).json()
+        assert {"name", "id", "expires", "expired"} == set(r["bubbles"][0])
+    serve(bot, scenario)
+    assert calls == [("text", ("7", "hi"), {"msg": None, "mentions": None, "bubble": "mexico"}), ("pet", ("7",), {}),
+                     ("comment", ("7", "1", "2"), {}), ("banner", ("7", "Menu", "b", None, "1"), {}),
+                     ("background", ("7", b"jpg"), {}), ("background", ("7", None), {})]
