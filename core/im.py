@@ -418,7 +418,7 @@ def gif_body(conv_id: str, short_id: int, url: str, width: int, height: int, cli
 
 def card_body(conv_id: str, short_id: int, text: str, title: str, signature: str, client_id: str) -> bytes:
     lines = ((1, "You sent a greeting card"), (2, "sent a greeting card"), (3, "[card]"), (7, "sent a greeting card"))
-    card = (f_bytes(2, f_str(1, title) + f_str(2, text) + f_str(3, signature) + f_varint(4, 1) + f_str(5, "normal")) +
+    card = (f_bytes(2, f_str(1, text) + f_str(2, title) + f_str(3, signature) + f_varint(4, 1) + f_str(5, "normal")) +
             f_bytes(101, b"".join(f_bytes(n, f_str(1, t)) for n, t in lines)) + f_bytes(200, f_bytes(1, f_str(1, ""))))
     return _send_body(conv_id, short_id, "", 1814, client_id) + f_bytes(13, f_bytes(15, card)) + f_str(14, "greeting_card")
 

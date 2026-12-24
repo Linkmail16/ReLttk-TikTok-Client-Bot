@@ -343,7 +343,7 @@ await bot.send_video_file(conv_id, "clip.mp4")         # your own video
 await bot.send_gif(conv_id, "https://media.tenor.com/...webp")
 await bot.send_music(conv_id, "7016547803243022337")   # share a sound
 await bot.send_live(conv_id, "username")               # share someone's LIVE
-await bot.send_card(conv_id, "happy birthday!", title="Ann", signature="Botty")   # greeting card
+await bot.send_card(conv_id, "happy birthday!", title="Ann", signature="Botty")   # greeting card, people can answer it with another
 await bot.send_sticker(conv_id, msg)                    # a sticker the bot got, or its msg["sticker_card"] saved before
 await bot.send_group_invite(conv_id, "https://tiktok.me/group/...")   # or a received msg["group_invite"]
 await bot.send_poll(conv_id, "lunch?", ["pizza", "sushi"], multiple=False, hours=24)   # only visual for now, see below

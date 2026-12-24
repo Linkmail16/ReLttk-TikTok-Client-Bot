@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-24, cards again
+
+### Fixed
+- `send_card` and received cards had the title and the text swapped: the text went in the small line at the top, cut short, and the title in the middle
+
 ## 2026-12-24, whispered answers
 
 ### Added

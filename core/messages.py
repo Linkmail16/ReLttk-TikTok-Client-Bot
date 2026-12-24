@@ -346,9 +346,8 @@ def _parse_message(body: bytes, m: Message, obj: dict, own_uid: str) -> dict:
         msg.update(voice_id=m.msg(24).str(1), voice_duration=found.group(0) if found else "")
     elif awe == 1814:
         written = card.msg(15, 2)
-        title, text = written.str(1), written.str(2)
-        msg.update(greeting_card_text=text or title or _greeting_text(body),
-                   greeting_card_title=title if text else "", greeting_card_signature=written.str(3))
+        msg.update(greeting_card_text=written.str(1) or _greeting_text(body),
+                   greeting_card_title=written.str(2), greeting_card_signature=written.str(3))
     elif awe == 1825:
         poll = card.msg(25)
         options = [{"id": o.int(1), "text": o.msg(2).str(1)} for o in map(parse, poll.all(4))]
