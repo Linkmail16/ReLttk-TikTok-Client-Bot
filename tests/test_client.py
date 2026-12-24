@@ -675,3 +675,258 @@ def test_send_gif_and_music(online, monkeypatch):
     monkeypatch.setattr(api, "get_music_detail", lambda *a: {})
     with pytest.raises(client_mod.SendError):
         run(online.send_music(PRIVATE, "6"))
+
+
+def account(uid):
+    b = client_mod.LttkClient(managed=True)
+    b._cookies, b._own_user_id = {"sessionid": "s" + uid, "multi_sids": uid + "%3As"}, uid
+    return b
+
+
+def test_each_account_has_its_own_cache(bot):
+    one, two = account("100"), account("300")
+    msg = mod("core.messages").parse_message(body({"text": "secret"}, sender=100), "100")
+    one._store_msg(msg)
+    assert two.get_messages() == [] and two.get_message(str(SERVER_ID)) is None
+    two._store_msg({**msg, "own": False})
+    two._forget("conv_id", PRIVATE)
+    assert one.get_message(str(SERVER_ID))["own"] is True
+
+
+def test_old_cache_goes_to_its_owner(tmp_path, monkeypatch):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE messages (msg_id TEXT PRIMARY KEY, conv_id TEXT, sender_id TEXT, awe_type INTEGER, ts INTEGER, data TEXT)")
+    db.execute("INSERT INTO messages VALUES ('5', '0:1:100:200', 's', 0, 1, '{}')")
+    db.commit()
+    db.close()
+    monkeypatch.setattr(client_mod, "_DB_PATH", path)
+    one, two = account("100"), account("300")
+    one._claim_old_messages()
+    two._claim_old_messages()
+    assert one.get_messages() == [{}] and two.get_messages() == []
+
+
+def test_locked_cache_doesnt_lose_messages(online):
+    import sqlite3
+    other = sqlite3.connect(client_mod._DB_PATH)
+    other.execute("BEGIN EXCLUSIVE")
+    receive(online, push(body({"text": "hi"})))
+    other.rollback()
+    other.close()
+    assert [e for e, _ in online.events] == ["message"]
+
+
+def test_own_id_is_known_without_network(bot, monkeypatch):
+    def down(*a, **k):
+        raise OSError("no network")
+    monkeypatch.setattr(api, "session_expired", down)
+    bot._own_user_id = ""
+    assert run(bot._check_session()) and bot._own_user_id == "100"
+
+
+def test_waits_while_the_own_id_is_unknown(bot, monkeypatch):
+    answers = [OSError("no network"), ""]
+
+    def expired(cookies):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def no_wait(seconds):
+        waits.append(seconds)
+    waits = []
+    monkeypatch.setattr(api, "session_expired", expired)
+    monkeypatch.setattr(api, "get_own_user_id", lambda ck: "77")
+    monkeypatch.setattr(api, "get_user_profiles", lambda *a: [])
+    monkeypatch.setattr(client_mod.asyncio, "sleep", no_wait)
+    bot._own_user_id, bot._cookies = "", {"sessionid": "s"}
+    assert run(bot._check_session()) and bot._own_user_id == "77" and waits == [5]
+
+
+def test_accepting_is_retried(online, monkeypatch):
+    calls = []
+
+    async def accept(conv_id):
+        calls.append(conv_id)
+        return len(calls) > 1
+    online.accept_request = accept
+    receive(online, push(body({"text": "1"}, server_id=1)), push(body({"text": "2"}, server_id=2)))
+    assert len(calls) == 1
+    online._accept_retry[PRIVATE] = 0
+    receive(online, push(body({"text": "3"}, server_id=3)))
+    assert len(calls) == 2 and [d["text"] for e, d in online.events if e == "message"] == ["1", "2", "3"]
+
+
+def test_accepting_by_hand(online, monkeypatch):
+    monkeypatch.setattr(mod("config"), "AUTO_ACCEPT_REQUESTS", False)
+    request = {"conv_id": PRIVATE, "short_id": SHORT, "inbox": im.INBOX_REQUESTS, "is_request": True, "last_index": 5, "badge": 1}
+    monkeypatch.setattr(api, "get_conversations", lambda *a, requests=False, **k: [dict(request)] if requests else [])
+    receive(online, push(body({"text": "hi"})))
+    with pytest.raises(ValueError, match="request"):
+        run(online.send_typing(PRIVATE))
+    assert run(online.accept_request(PRIVATE))
+    assert online._convs[PRIVATE]["inbox"] == im.INBOX_PRIVATE
+    run(online.send_typing(PRIVATE))
+
+
+def test_order_is_kept_while_accepting(online):
+    async def accept(conv_id):
+        await asyncio.sleep(0.05)
+        online._accepted_strangers.add(conv_id)
+        return True
+    online.accept_request = accept
+    receive(online, *(push(body({"text": str(i)}, server_id=i)) for i in (1, 2, 3)))
+    assert [d["text"] for e, d in online.events if e == "message"] == ["1", "2", "3"]
+
+
+def test_chats_are_loaded_once_at_the_start(online, monkeypatch):
+    loads = []
+
+    def inbox(*a, **k):
+        loads.append(1)
+        if len(loads) == 1:
+            raise OSError("down")
+        return [{"conv_id": PRIVATE, "short_id": SHORT, "inbox": 0, "last_index": 1, "badge": 0}]
+    monkeypatch.setattr(api, "get_conversations", inbox)
+
+    async def both():
+        return await asyncio.gather(*(online._conv(PRIVATE, strict=True) for _ in range(2)), return_exceptions=True)
+
+    async def go():
+        assert all(isinstance(r, mod("core.http").TikTokError) for r in await both()) and len(loads) == 1
+        assert [r["short_id"] for r in await both()] == [SHORT, SHORT] and len(loads) == 2
+    run(go())
+
+
+def test_refusal_goes_to_the_right_message(online):
+    online.websocket.reply = None
+
+    async def go():
+        sends = [asyncio.create_task(online.send_message(PRIVATE, t, wait=1)) for t in ("a", "b")]
+        while len(online.websocket.sent) < 2:
+            await asyncio.sleep(0.01)
+        seq = next(s.int(2) for s in online.websocket.sent if b'"b"' in s.msg(8, 100).bytes(4))
+        payload = f_varint(1, 100) + f_varint(2, seq) + pb.f_bytes(6, pb.f_bytes(100, f_varint(5, 7) + f_str(6, "no")))
+        online._handle_frame(pb.f_bytes(8, payload))
+        return await asyncio.gather(*sends, return_exceptions=True)
+    first, second = run(go())
+    assert first[0] == 0 and isinstance(second, client_mod.SendError)
+
+
+def test_lost_connection_while_sending(online):
+    from websockets.exceptions import ConnectionClosedError
+
+    class Closed:
+        async def send(self, raw):
+            raise ConnectionClosedError(None, None)
+    online.websocket = Closed()
+    with pytest.raises(client_mod.SendError):
+        run(online.send_message(PRIVATE, "hi"))
+
+
+def test_on_start_doesnt_pile_up(bot):
+    alive, starts = set(), []
+
+    async def on_start(b):
+        starts.append(1)
+        me = len(starts)
+        while True:
+            alive.add(me)
+            await asyncio.sleep(0.01)
+
+    async def drop():
+        await asyncio.sleep(0.03)
+        raise OSError("drop")
+
+    async def forever():
+        await asyncio.Event().wait()
+    bot._plugins, bot._receiver = {"p": types.SimpleNamespace(on_start=on_start)}, drop
+    for loop in ("_heartbeat", "_watch_plugins", "_stranger_loop", "_streak_loop", "_console"):
+        setattr(bot, loop, forever)
+
+    async def go():
+        for _ in range(3):
+            with pytest.raises(OSError):
+                await bot._serve()
+        await asyncio.sleep(0)
+        alive.clear()
+        await asyncio.sleep(0.05)
+    run(go())
+    assert len(starts) == 3 and not alive
+
+
+def test_plugin_files_that_vanish_or_fail(bot, tmp_path, monkeypatch):
+    for name, code in (("gone", ""), (".lock", ""), ("quits", "import sys\nsys.exit()"),
+                       ("good", "from __future__ import annotations\nfrom dataclasses import dataclass\n@dataclass\nclass A:\n    x: int = 1\n")):
+        (tmp_path / f"{name}.py").write_text(code)
+    real = client_mod.os.path.getmtime
+
+    def getmtime(path):
+        if "gone" in path:
+            raise FileNotFoundError(path)
+        return real(path)
+    monkeypatch.setattr(client_mod.os.path, "getmtime", getmtime)
+    monkeypatch.setattr(bot, "_plugins_dir", lambda: str(tmp_path))
+    bot._load_plugins()
+    assert list(bot._plugins) == ["good"]
+    monkeypatch.setattr(bot, "_plugins_dir", lambda: str(tmp_path / "nothing"))
+    bot._load_plugins()
+
+
+def test_expired_link_is_renewed(online, monkeypatch):
+    http, asked = mod("core.http"), []
+
+    def download(url, headers=None, cookies=None):
+        asked.append(url)
+        return (403, {}, b"") if url == "https://old" else (200, {}, b"video")
+
+    async def fresh(msg):
+        return {**msg, "video_url": "https://new"}
+    monkeypatch.setattr(http, "download", download)
+    online.fetch_message = fresh
+    msg = {"awe_type": 1803, "server_id": "9", "video_url": "https://old"}
+    assert run(online.download(msg)) == (b"video", "9.mp4") and asked == ["https://old", "https://new"]
+
+
+def test_photo_posts_use_the_mirrors(online, monkeypatch):
+    def download(url, headers=None, cookies=None):
+        if url == "page":
+            return 200, {"content-type": "text/html"}, b"<html>"
+        return (403, {}, b"") if url == "bad" else (200, {}, b"GIF8")
+    monkeypatch.setattr(mod("core.http"), "download", download)
+    detail = {"itemInfo": {"itemStruct": {"imagePost": {"images": [{"imageURL": {"urlList": ["bad", "page", "ok"]}}]}}}}
+    monkeypatch.setattr(api, "get_item_detail", lambda *a: detail)
+    assert run(online.download_item("../5")) == (b"GIF8", ".._5.gif")
+    sticker = {"awe_type": 1805, "sticker_url": "ok", "sticker_id": "a:b\n/c"}
+    assert run(online.download(sticker))[1] == "a_b__c.awebp"
+
+
+def test_group_that_cant_be_named(online, monkeypatch):
+    async def request(cmd, conv, body, timeout=10):
+        return pb.Message()
+
+    async def edit(conv_id, **kw):
+        raise im.ImError("name not allowed")
+    online._ws_request, online.edit_group = request, edit
+    monkeypatch.setattr(im, "parse_conversation", lambda *a: {"conv_id": GROUP, "last_index": 0, "badge": 0})
+    assert run(online.create_group(["200"], "x")) == GROUP
+
+
+def test_photo_from_a_path(online, monkeypatch, tmp_path):
+    (tmp_path / "a.png").write_bytes(b"png")
+    seen = []
+    monkeypatch.setattr(mod("core.upload"), "upload_photo", lambda data, ck: seen.append(data) or {})
+    monkeypatch.setattr(mod("core.upload"), "photo_body", lambda *a: b"")
+    run(online.send_photo(PRIVATE, tmp_path / "a.png", wait=0))
+    assert seen == [b"png"]
+
+
+def test_qr_scanned_with_another_account(bot, monkeypatch):
+    monkeypatch.setattr(mod("qrlogin"), "run", lambda did, stop, account: "bob")
+    b = client_mod.LttkClient(managed=True)
+    b._active_session = "alice"
+    assert run(b._login()) is False
+    assert (b._active_session, b.logged_in_as, b._cookies) == ("alice", "bob", {})

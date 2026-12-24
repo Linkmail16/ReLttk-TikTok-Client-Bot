@@ -1,5 +1,8 @@
 import hashlib
+import http.client
+import ipaddress
 import json
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -8,12 +11,18 @@ from .. import config
 from .signer_client import UA, sign_query
 
 try:
-    from curl_cffi import requests as _curl
+    from curl_cffi import CurlOpt, requests as _curl
 except ImportError:
     _curl = None
 
 WEB = "https://www.tiktok.com"
 BROWSER_VERSION = UA.split("/", 1)[1]
+MAX_DOWNLOAD = 200 * 2**20
+_REDIRECTS = (301, 302, 303, 307, 308)
+_LOCAL_NETS = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+    "::/127", "fe80::/10",
+)]
 
 _known_devices: dict[str, str] = {}
 
@@ -27,7 +36,7 @@ def cookie_str(cookies: dict) -> str:
     for k, v in dict(cookies or {}).items():
         if k.startswith("_meta") or not isinstance(v, str):
             continue
-        pairs.append(f"{k}={v}".encode("latin-1", "ignore").decode("latin-1"))
+        pairs.append(f"{k}={v}".encode("ascii", "ignore").decode())
     return "; ".join(pairs)
 
 
@@ -61,8 +70,61 @@ def verify_fp(cookies: dict) -> str:
     return cookies.get("s_v_web_id", "") or config.VERIFY_FP or ""
 
 
+def is_tiktok_url(url: str) -> bool:
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    return parts.scheme == "https" and (host == "tiktok.com" or host.endswith(".tiktok.com"))
+
+
+def _check_public(url: str):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        raise TikTokError("download refused: not an https address")
+    try:
+        found = {info[4][0] for info in socket.getaddrinfo(parts.hostname, parts.port or 443, type=socket.SOCK_STREAM)}
+    except (OSError, UnicodeError):
+        return
+    for address in found:
+        ip = ipaddress.ip_address(address.split("%")[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if any(ip in net for net in _LOCAL_NETS):
+            raise TikTokError("download refused: the address is inside the local network")
+
+
+def download(url: str, headers: dict | None = None, cookies: dict | None = None) -> tuple[int, dict, bytes]:
+    for _ in range(6):
+        status, out, data = request("GET", url, headers, cookies=cookies if is_tiktok_url(url) else None,
+                                    timeout=600, public=True)
+        if status not in _REDIRECTS or not out.get("location"):
+            return status, out, data
+        url = urllib.parse.urljoin(url, out["location"])
+    raise TikTokError("download failed: too many redirects")
+
+
+def _urllib_request(method: str, url: str, headers: dict, body: bytes | None, timeout: float, public: bool):
+    cookie = headers.pop("Cookie", "")
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    if cookie:
+        req.add_unredirected_header("Cookie", cookie)
+    opener = urllib.request.build_opener(*([_NoRedirect] if public else []))
+    try:
+        try:
+            resp = opener.open(req, timeout=min(timeout, 30))
+        except urllib.error.HTTPError as e:
+            resp = e
+        with resp:
+            data = resp.read(MAX_DOWNLOAD + 1)
+            if len(data) > MAX_DOWNLOAD:
+                raise TikTokError("the file is too big")
+            return resp.status, data, resp.headers
+    except http.client.HTTPException as e:
+        raise TikTokError(f"connection cut: {type(e).__name__}") from None
+
+
 def request(method: str, url: str, headers: dict | None = None, body: bytes | None = None,
-            cookies: dict | None = None, timeout: float = 15) -> tuple[int, dict, bytes]:
+            cookies: dict | None = None, timeout: float = 15, public: bool = False) -> tuple[int, dict, bytes]:
+    if public:
+        _check_public(url)
     h = {
         "User-Agent":      UA,
         "Accept":          "*/*",
@@ -76,18 +138,15 @@ def request(method: str, url: str, headers: dict | None = None, body: bytes | No
     if cookies:
         h["Cookie"] = cookie_str(cookies)
     if _curl:
-        r = _curl.request(method, url, headers=h, data=body, timeout=timeout,
-                          impersonate="chrome", default_headers=False)
+        limits = {CurlOpt.LOW_SPEED_LIMIT: 1000, CurlOpt.LOW_SPEED_TIME: 30 if public else 120,
+                  CurlOpt.MAXFILESIZE_LARGE: MAX_DOWNLOAD}
+        r = _curl.request(method, url, headers=h, data=body, timeout=timeout, allow_redirects=not public,
+                          impersonate="chrome", default_headers=False, curl_options=limits)
         status, data = r.status_code, r.content
         out = {k.lower(): v for k, v in r.headers.items()}
         fresh = r.cookies.get_dict().get("msToken", "")
     else:
-        req = urllib.request.Request(url, data=body, method=method, headers=h)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                status, data, raw = resp.status, resp.read(), resp.headers
-        except urllib.error.HTTPError as e:
-            status, data, raw = e.code, e.read(), e.headers
+        status, data, raw = _urllib_request(method, url, h, body, timeout, public)
         out = {k.lower(): v for k, v in raw.items()}
         fresh = next((c.split(";")[0][8:] for c in raw.get_all("Set-Cookie") or []
                       if c.startswith("msToken=")), "")
@@ -108,7 +167,7 @@ def redirect_of(url: str) -> str:
         with opener.open(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=10):
             return ""
     except urllib.error.HTTPError as e:
-        return urllib.parse.urljoin(url, e.headers.get("Location", "")) if e.code in (301, 302, 303, 307, 308) else ""
+        return urllib.parse.urljoin(url, e.headers.get("Location", "")) if e.code in _REDIRECTS else ""
 
 
 def web_query(cookies: dict, extra: dict | None = None) -> str:

@@ -328,11 +328,11 @@ def test_photo_decryption():
     ("https://nottiktok.com/x", False), ("https://tiktok.com.evil.com/", False), ("http://www.tiktok.com/", False),
 ])
 def test_cookies_only_go_to_tiktok(url, ok):
-    assert media.is_tiktok_url(url) is ok
+    assert http.is_tiktok_url(url) is ok
 
 
 def test_cookies_and_device():
-    assert http.cookie_str({"a": "1", "_meta": {"x": 1}, "b": "é\u2068"}) == "a=1; b=é"
+    assert http.cookie_str({"a": "1", "_meta": {"x": 1}, "b": "v\u00f1\u2068"}) == "a=1; b=v"
     one, two = {"multi_sids": "100%3Aa"}, {"multi_sids": "200%3Ab"}
     did = http.device_id_for(one)
     assert did == http.device_id_for(dict(one)) != http.device_id_for(two)
@@ -397,3 +397,104 @@ def test_photo_sent_from_the_web():
         return f_bytes(20, f_str(1, name) + f_str(2, url) + f_varint(20, 640) + f_varint(21, 480))
     m = parse(body(ctype=1802, tail=f_bytes(24, f_str(1, "uri") + f_str(3, "ab" * 32) + file("preview", "https://p") + file("full", "https://f"))))
     assert (m["image_url"], m["image_key"], m["image_width"], m["image_height"]) == ("https://f", "ab" * 32, 640, 480)
+
+
+def test_negative_numbers_are_refused():
+    for call in (lambda: pb.varint(-1), lambda: im.join_answer_body("-1", True), lambda: im.group_role_body(GROUP, 1, "-1", 2)):
+        with pytest.raises(ValueError):
+            call()
+
+
+@pytest.mark.parametrize("content", [
+    {"aweType": []}, {"aweType": 2**70}, {"aweType": -5}, {"tips": "x", "template": [None, 3]}, {"tips": "x", "template": 5},
+    {"aweType": 103102, "subject_users": 7, "object_users": [None]}, {"aweType": 103102, "max_display_subject_users": "x"},
+    {"aweType": 103301, "group": "x"}, {"aweType": 40, "comment_image_list": 4},
+])
+@pytest.mark.parametrize("ctype", [None, 7])
+def test_odd_messages_dont_break_the_rest(content, ctype):
+    m = parse(body(content, conv=GROUP, ctype=ctype))
+    assert m["server_id"] == str(SERVER_ID) and 0 <= m["awe_type"] < 2**31
+    page = pb.parse(f_bytes(1, body(content, ctype=ctype)) + f_bytes(2, f_str(1, PRIVATE) + f_varint(2, SHORT)))
+    convs = {}
+    im.parse_inbox_page(page, 0, "100", convs)
+    assert list(convs) == [PRIVATE]
+
+
+def test_half_emoji_and_deep_json():
+    half = f_str(1, PRIVATE) + f_varint(3, 5) + f_varint(6, 7) + f_varint(7, 200) + f_str(8, '{"text": "cut \\ud83d", "ok": "\\ud83d\\ude00"}')
+    parse(half)["text"].encode("utf-8")
+    assert parse(half)["text"].startswith("cut ")
+    deep = f_str(1, PRIVATE) + f_varint(3, 5) + f_varint(6, 7) + f_str(8, '{"text": ' + "[" * 100000)
+    assert parse(deep)["kind"] == "unsupported"
+
+
+def test_people_cant_fake_group_events():
+    fake = parse(body({"aweType": 103103, "text": "hi", "subject_users": [{"uid": 200}]}, conv=GROUP, ctype=7))
+    assert fake["kind"] == "text" and fake["group_event"] is None
+    tips = parse(body({"tips": "Ann is an admin", "text": "hi"}, conv=GROUP, ctype=7))
+    assert tips["kind"] == "text" and tips["group_event"] is None
+
+
+def test_downloads_stay_out_of_the_local_network(monkeypatch):
+    for url in ("http://p16.tiktokcdn.com/a", "https://127.0.0.1/a", "https://192.168.1.1/", "https://[::1]/", "file:///c:/x"):
+        with pytest.raises(http.TikTokError):
+            http.download(url)
+    asked = []
+
+    def request(method, url, headers=None, body=None, cookies=None, timeout=15, public=False):
+        asked.append((url, bool(cookies), public))
+        return (302, {"location": "https://cdn.example/f"}, b"") if "tiktok.com" in url else (200, {}, b"data")
+    monkeypatch.setattr(http, "request", request)
+    assert http.download("https://www.tiktok.com/v", None, {"sessionid": "s"})[2] == b"data"
+    assert asked == [("https://www.tiktok.com/v", True, True), ("https://cdn.example/f", False, True)]
+    monkeypatch.setattr(http, "request", lambda *a, **k: (302, {"location": "/again"}, b""))
+    with pytest.raises(http.TikTokError, match="redirects"):
+        http.download("https://www.tiktok.com/v")
+
+
+@pytest.mark.parametrize("curl", [True, False])
+def test_download_size_limit(monkeypatch, curl):
+    import http.server
+    import threading
+
+    class Endless(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            try:
+                while True:
+                    self.wfile.write(b"x" * 65536)
+            except OSError:
+                pass
+    web = mod("core.http")
+    if curl and not web._curl:
+        pytest.skip("curl_cffi is not installed")
+    if not curl:
+        monkeypatch.setattr(web, "_curl", None)
+    monkeypatch.setattr(web, "MAX_DOWNLOAD", 500_000)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endless)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    with pytest.raises((web.TikTokError, OSError)):
+        web.request("GET", f"http://127.0.0.1:{server.server_port}/", timeout=5)
+    server.shutdown()
+    server.server_close()
+
+
+def test_damaged_images():
+    size = mod("core.upload").image_size
+    jpeg = b"\xff\xd8\xff\xff\xe0\x00\x04ab\xff\xff\xff\xc0\x00\x11\x08" + (300).to_bytes(2, "big") + (400).to_bytes(2, "big") + b"\0" * 9
+    assert size(jpeg) == (400, 300)
+    for bad in (b"\x89PNG\r\n\x1a\n", b"GIF89a", b"RIFF\0\0\0\0WEBPVP8X", b"\xff\xd8\xff"):
+        with pytest.raises(ValueError):
+            size(bad)
+
+
+def test_limits_are_not_an_expired_login(monkeypatch):
+    api = mod("core.api")
+    for status, expected in ((429, "HTTP 429"), (502, "HTTP 502"), (200, "Login expired")):
+        monkeypatch.setattr(http, "request", lambda *a, **k: (status, {}, b'{"data": {"description": "x"}}'))
+        with pytest.raises(http.TikTokError, match=expected):
+            api.get_account({"sessionid": "s"})

@@ -1,5 +1,6 @@
-import os
+import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -15,31 +16,12 @@ _CHROMIUM_PATHS = {
 _FIREFOX_PROFILES = os.path.expandvars(r"%APPDATA%\Mozilla\Firefox\Profiles")
 
 
-_BROWSER_PROCS = {
-    "chrome":  "chrome",
-    "brave":   "brave",
-    "edge":    "msedge",
-    "firefox": "firefox",
-}
-
 def _read_locked_file(path: str, browser: str) -> bytes:
     try:
         with open(path, "rb") as f:
             return f.read()
     except PermissionError:
-        pass
-
-    import subprocess, time
-    proc = _BROWSER_PROCS.get(browser)
-    if proc:
-        subprocess.run(["taskkill", "/F", "/IM", f"{proc}.exe"], capture_output=True)
-        time.sleep(1.5)
-
-    try:
-        with open(path, "rb") as f:
-            return f.read()
-    except PermissionError:
-        raise PermissionError(f"couldn't read the cookies file for {browser}")
+        raise PermissionError(f"{browser} is using its cookies, close it completely and try again") from None
 
 
 def _get_chromium_key(browser: str) -> bytes:
@@ -57,7 +39,7 @@ def _get_chromium_key(browser: str) -> bytes:
     return bytes(blob_out.pbData[:blob_out.cbData])
 
 
-def _decrypt_chromium(encrypted: bytes, browser: str = "") -> str:
+def _decrypt_chromium(encrypted: bytes, browser: str = "", host: str = "") -> str:
     if not encrypted:
         return ""
     prefix = encrypted[:3]
@@ -68,18 +50,10 @@ def _decrypt_chromium(encrypted: bytes, browser: str = "") -> str:
             nonce = encrypted[3:15]
             ct    = encrypted[15:-16]
             tag   = encrypted[-16:]
-            return AES.new(key, AES.MODE_GCM, nonce=nonce).decrypt_and_verify(ct, tag).decode("utf-8", errors="replace")
-        except Exception:
-            pass
-    elif prefix == b"v20":
-        try:
-            key = _get_chromium_key(browser)
-            from Crypto.Cipher import AES
-            inner = encrypted[3:]
-            nonce = inner[32:44]
-            ct    = inner[44:-16]
-            tag   = inner[-16:]
-            return AES.new(key, AES.MODE_GCM, nonce=nonce).decrypt_and_verify(ct, tag).decode("utf-8", errors="replace")
+            plain = AES.new(key, AES.MODE_GCM, nonce=nonce).decrypt_and_verify(ct, tag)
+            if plain[:32] == hashlib.sha256(host.encode()).digest():
+                plain = plain[32:]
+            return plain.decode("utf-8", errors="replace")
         except Exception:
             pass
     try:
@@ -107,7 +81,7 @@ def _read_chromium(browser: str) -> dict:
         conn = sqlite3.connect(f"file:{tmp}?mode=ro&immutable=1", uri=True)
         cur = conn.cursor()
         cur.execute(
-            "SELECT name, encrypted_value FROM cookies WHERE host_key LIKE '%tiktok.com%'"
+            "SELECT name, encrypted_value, host_key FROM cookies WHERE host_key LIKE '%tiktok.com%'"
         )
         rows = cur.fetchall()
         conn.close()
@@ -118,52 +92,16 @@ def _read_chromium(browser: str) -> dict:
             pass
 
     cookies = {}
-    for name, enc_val in rows:
+    for name, enc_val, host in rows:
         if name not in _TIKTOK_KEYS:
             continue
-        val = _decrypt_chromium(bytes(enc_val), browser)
+        if name == "sessionid" and bytes(enc_val[:3]) == b"v20":
+            raise RuntimeError(f"this version of {browser} doesn't let other programs read its cookies, "
+                               "export them with an extension and use: python main.py cookies cookies.json")
+        val = _decrypt_chromium(bytes(enc_val), browser, host)
         if val:
             cookies[name] = val
     return cookies
-
-
-def _debug_all_cookies(browser: str) -> dict:
-    browser = browser.lower()
-    if browser == "firefox":
-        profile = None
-        for name in os.listdir(_FIREFOX_PROFILES):
-            if "default-release" in name:
-                profile = os.path.join(_FIREFOX_PROFILES, name)
-                break
-        db_path = os.path.join(profile, "cookies.sqlite")
-        tmp = tempfile.mktemp(suffix=".db")
-        shutil.copy2(db_path, tmp)
-        try:
-            conn = sqlite3.connect(f"file:{tmp}?mode=ro&immutable=1", uri=True)
-            cur = conn.cursor()
-            cur.execute("SELECT name, value FROM moz_cookies WHERE host LIKE '%tiktok.com%'")
-            rows = cur.fetchall()
-            conn.close()
-        finally:
-            try: os.remove(tmp)
-            except: pass
-        return {name: val for name, val in rows}
-    else:
-        path = _CHROMIUM_PATHS.get(browser)
-        data = _read_locked_file(path, browser)
-        tmp = tempfile.mktemp(suffix=".db")
-        try:
-            with open(tmp, "wb") as f:
-                f.write(data)
-            conn = sqlite3.connect(f"file:{tmp}?mode=ro&immutable=1", uri=True)
-            cur = conn.cursor()
-            cur.execute("SELECT name, encrypted_value FROM cookies WHERE host_key LIKE '%tiktok.com%'")
-            rows = cur.fetchall()
-            conn.close()
-        finally:
-            try: os.remove(tmp)
-            except: pass
-        return {name: _decrypt_chromium(bytes(enc), browser) for name, enc in rows}
 
 
 def _read_firefox() -> dict:
@@ -187,17 +125,19 @@ def _read_firefox() -> dict:
         raise FileNotFoundError(f"couldn't find cookies.sqlite in {profile}")
 
     tmp = tempfile.mktemp(suffix=".db")
-    shutil.copy2(db_path, tmp)
+    conn = None
     try:
+        shutil.copy2(db_path, tmp)
+        if os.path.exists(db_path + "-wal"):
+            shutil.copy2(db_path + "-wal", tmp + "-wal")
         conn = sqlite3.connect(tmp)
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT name, value FROM moz_cookies WHERE host LIKE '%tiktok.com%'"
-        )
-        rows = cur.fetchall()
-        conn.close()
+        rows = conn.execute("SELECT name, value FROM moz_cookies WHERE host LIKE '%tiktok.com%'").fetchall()
     finally:
-        os.remove(tmp)
+        if conn:
+            conn.close()
+        for leftover in (tmp, tmp + "-wal", tmp + "-shm"):
+            if os.path.exists(leftover):
+                os.remove(leftover)
 
     return {name: val for name, val in rows if name in _TIKTOK_KEYS and val}
 

@@ -65,12 +65,26 @@ def _printable(raw: bytes) -> str | None:
     return text if all(c >= " " or c in "\t\n\r" for c in text) else None
 
 
+_HALF_EMOJI = re.compile(r"\\u[dD][89a-fA-F]")
+
+
+def _whole_text(obj):
+    text = json.dumps(obj, ensure_ascii=False)
+    return json.loads(text.encode("utf-16", "surrogatepass").decode("utf-16", "replace"))
+
+
 def _json(raw) -> dict:
     try:
         obj = json.loads(raw)
-    except (ValueError, TypeError):
+        if isinstance(raw, str) and _HALF_EMOJI.search(raw):
+            obj = _whole_text(obj)
+    except (ValueError, TypeError, RecursionError):
         return {}
     return obj if isinstance(obj, dict) else {}
+
+
+def _dicts(value) -> list[dict]:
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
 
 def _url(obj: dict, key: str) -> str:
@@ -110,7 +124,7 @@ _GROUP_EVENTS = {
 
 def _people(users) -> list[dict]:
     return [{"uid": str(u.get("uid", "")), "nickname": u.get("nickname", ""), "sec_uid": u.get("sec_uid", "")}
-            for u in users or []]
+            for u in _dicts(users)]
 
 
 def _names(people: list[dict], own_uid: str, limit: int = 10) -> str:
@@ -163,7 +177,7 @@ _PROFILE_LINK = re.compile(r"user/profile/(\d+)")
 
 def _group_notice(obj: dict, sender: str) -> dict | None:
     people = []
-    for t in obj.get("template") or []:
+    for t in _dicts(obj.get("template")):
         found = _PROFILE_LINK.search(str(t.get("link", "")))
         if found:
             people.append({"uid": found.group(1), "nickname": t.get("name", ""), "sec_uid": ""})
@@ -180,7 +194,7 @@ def _group_notice(obj: dict, sender: str) -> dict | None:
 
 def _system_text(obj: dict) -> str:
     text = str(obj["tips"])
-    for t in obj.get("template") or []:
+    for t in _dicts(obj.get("template")):
         name = str(t.get("name", "")).strip()
         text = text.replace("{{%s}}" % t.get("key"), "" if name == "." else name)
     return " ".join(text.split())
@@ -193,15 +207,29 @@ def _hidden_from(ext: dict, own_uid: str) -> bool:
     return (any(only) and own_uid not in only) or own_uid in never
 
 
+_USER_CONTENT = (5, 7, 8, 22, 25, 1021)
+
+
 def parse_message(body: bytes, own_uid: str = "") -> dict | None:
     m = parse(body)
-    conv_id = m.str(1)
-    if not conv_id or not m.int(3):
+    if not m.str(1) or not m.int(3):
         return None
-    raw_content = m.str(8)
-    obj, ext = _json(raw_content), m.kv(9)
+    obj = _json(m.str(8))
+    try:
+        return _parse_message(body, m, obj, own_uid)
+    except Exception:
+        return _parse_message(body, m, {}, own_uid)
+
+
+def _parse_message(body: bytes, m: Message, obj: dict, own_uid: str) -> dict:
+    conv_id, raw_content, ext = m.str(1), m.str(8), m.kv(9)
     content_type = m.int(6)
     awe = obj.get("aweType", content_type)
+    if not isinstance(awe, int) or not 0 <= awe < 2**31:
+        awe = content_type
+    from_user = content_type in _USER_CONTENT
+    if from_user and 100000 <= awe != 103301:
+        awe = content_type
     card = m.msg(20)
     mentioned = re.findall(r"\d+", ext.get("a:mentioned_uids") or ext.get("s:mentioned_users") or "")
 
@@ -252,7 +280,7 @@ def parse_message(body: bytes, own_uid: str = "") -> dict | None:
         if story.get("itemId"):
             msg.update(kind="story", awe_type=1025, story_item_id=str(story["itemId"]),
                        story_uid=str(story.get("uid", "")), story_title=story.get("content_name", ""))
-    elif "tips" in obj:
+    elif "tips" in obj and not from_user:
         msg.update(kind="system", text=_system_text(obj))
         event = _group_notice(obj, msg["sender_id"]) if msg["is_group"] else None
         if event:
@@ -265,7 +293,7 @@ def parse_message(body: bytes, own_uid: str = "") -> dict | None:
                                  "avatar": group.get("avatar_url", ""), "inviter": obj.get("inviter_name", "")})
     elif awe == 502:
         msg.update(sticker_url=_url(obj, "url"), sticker_id=str(obj.get("sticker_id", "")))
-    elif isinstance(awe, int) and awe >= 100000:
+    elif awe >= 100000:
         _set_group_event(msg, _group_event(obj, own_uid))
     elif awe in (800, 810):
         msg.update(video_id=str(obj.get("itemId", "")), video_creator=str(obj.get("uid", "")))
@@ -301,7 +329,7 @@ def parse_message(body: bytes, own_uid: str = "") -> dict | None:
         kind = meta.get("a:sticker_type", "")
         msg.update(sticker_url=card.msg(7, 1).str(2) or _sticker_url(body),
                    sticker_id=meta.get("a:sticker_id", ""),
-                   sticker_type=int(kind) if kind.isdigit() else 0,
+                   sticker_type=int(kind) if kind.isdecimal() else 0,
                    sticker_origin_video_id=meta.get("a:origin_video_id", ""),
                    sticker_creator_uid=meta.get("a:sticker_creator_user_id", ""))
     elif awe == 1813:
@@ -381,8 +409,8 @@ def _embedded_json(raw: bytes, marker: bytes) -> dict:
     if start == -1:
         return {}
     try:
-        return json.JSONDecoder().raw_decode(raw[start:].decode("utf-8", "replace"))[0]
-    except ValueError:
+        return _whole_text(json.JSONDecoder().raw_decode(raw[start:].decode("utf-8", "replace"))[0])
+    except (ValueError, RecursionError):
         return {}
 
 
@@ -431,8 +459,9 @@ def parse_join_request(body: bytes) -> dict | None:
 def parse_pin(body: bytes) -> dict | None:
     m = parse(body)
     obj = _json(m.str(8)) if m.int(6) == 1 else {}
-    template = (obj.get("template") or [{}])[0]
-    key = str((template.get("extra") or {}).get("starling_key", ""))
+    template = next(iter(_dicts(obj.get("template"))), {})
+    extra = template.get("extra")
+    key = str(extra.get("starling_key", "")) if isinstance(extra, dict) else ""
     found = _PROFILE_LINK.search(str(template.get("link", "")))
     if not key.startswith("dm_pin") or not found or not obj.get("target_message_id"):
         return None

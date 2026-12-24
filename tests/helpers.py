@@ -9,9 +9,15 @@ PRIVATE, GROUP = "0:1:100:200", "7000000000000000001"
 SERVER_ID, INDEX, SHORT = 7643714214541166097, 1796267586000123, 7305620471088775555
 
 
-def body(content=None, *, conv=PRIVATE, sender=200, ctype=7, server_id=SERVER_ID, ext=None, tail=b""):
+def content_type(content):
+    if "tips" in content:
+        return 1
+    return 1031 if (content.get("aweType") or 0) > 103000 else 7
+
+
+def body(content=None, *, conv=PRIVATE, sender=200, ctype=None, server_id=SERVER_ID, ext=None, tail=b""):
     return (f_str(1, conv) + f_varint(2, 1) + f_varint(3, server_id) + f_varint(4, INDEX) +
-            f_varint(5, SHORT) + f_varint(6, ctype) + f_varint(7, sender) +
+            f_varint(5, SHORT) + f_varint(6, content_type(content or {}) if ctype is None else ctype) + f_varint(7, sender) +
             f_str(8, json.dumps(content or {})) +
             b"".join(f_kv(9, k, v) for k, v in {"s:client_message_id": "CID-1", **(ext or {})}.items()) +
             f_varint(10, 1796267586000) + f_str(14, "sec") + tail)

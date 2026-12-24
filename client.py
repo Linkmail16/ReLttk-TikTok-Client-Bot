@@ -3,17 +3,21 @@ import importlib.util
 import io
 import json
 import os
+import pathlib
 import re
 import sqlite3
 import sys
+import threading
 import time
 import uuid
+import weakref
 import zipfile
 from datetime import datetime
 
 import websockets
+from websockets.exceptions import ConnectionClosed
 
-from . import config
+from . import config, console
 from . import log as _log
 from .core import api, http, im, media, messages, upload
 from .core.signer_client import UA
@@ -46,7 +50,8 @@ class LttkClient:
         self.websocket = None
         self.connected = False
         self.needs_login = False
-        self._own_user_id: str = ""
+        self.logged_in_as = ""
+        self._own_user_id: str = http.own_uid_from_cookies(self._cookies)
         self._plugins: dict[str, object] = {}
         self._plugin_mtimes: dict[str, float] = {}
         self._user_cache: dict[str, dict] = {}
@@ -54,10 +59,17 @@ class LttkClient:
         self._typing_now: dict[tuple[str, str], asyncio.TimerHandle] = {}
         self._convs: dict[str, dict] = {}
         self._inbox_loaded_at = 0.0
+        self._inbox_tries = 0
+        self._inbox_error = ""
+        self._inbox_lock = asyncio.Lock()
+        self._chat_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        self._names_failed: dict[str, float] = {}
+        self._accept_retry: dict[str, float] = {}
         self._accepted_strangers: set[str] = set()
         self._stranger_fail_counts: dict[str, int] = {}
         self._sent_echo: dict[str, dict] = {}
         self._pending: dict[str, asyncio.Future] = {}
+        self._sending: dict[int, str] = {}
         self._requests: dict[int, asyncio.Future] = {}
         self._typing_sent: dict[str, float] = {}
         self._last_pin: tuple = ()
@@ -108,12 +120,20 @@ class LttkClient:
     def _load_plugins(self):
         pdir = self._plugins_dir()
         current = set()
-        for fname in os.listdir(pdir):
-            if not fname.endswith(".py") or fname.startswith("_"):
+        try:
+            files = os.listdir(pdir)
+        except OSError as e:
+            _log.error("lttk", f"couldn't read the plugins folder: {e}")
+            return
+        for fname in files:
+            if not fname.endswith(".py") or fname.startswith(("_", ".")):
                 continue
             name = fname[:-3]
             path = os.path.join(pdir, fname)
-            mtime = os.path.getmtime(path)
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
             current.add(name)
             if self._plugin_mtimes.get(name) != mtime:
                 action = "new" if name not in self._plugins else "modified"
@@ -121,11 +141,12 @@ class LttkClient:
                 try:
                     spec = importlib.util.spec_from_file_location(f"bot.plugins.{name}", path)
                     mod = importlib.util.module_from_spec(spec)
+                    sys.modules[spec.name] = mod
                     spec.loader.exec_module(mod)
                     self._plugins[name] = mod
                     _log.plugin("lttk", action, name)
-                except Exception as e:
-                    _log.error("lttk", f"error loading plugin {name}: {e}")
+                except (Exception, SystemExit) as e:
+                    _log.error("lttk", f"error loading plugin {name}: {type(e).__name__}: {e}")
         for name in list(self._plugin_mtimes):
             if name not in current:
                 del self._plugin_mtimes[name]
@@ -148,56 +169,91 @@ class LttkClient:
                 _log.error("lttk", f"error in plugin {name} ({hook}): {type(e).__name__}: {e}")
 
     def _init_msg_db(self):
-        self._msg_db = sqlite3.connect(_DB_PATH, check_same_thread=False)
-        self._msg_db.execute("""
+        self._msg_db = db = sqlite3.connect(_DB_PATH, timeout=0.5, check_same_thread=False)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+        if columns and "account" not in columns:
+            db.execute("ALTER TABLE messages RENAME TO old_messages")
+        db.execute("""
             CREATE TABLE IF NOT EXISTS messages (
-                msg_id TEXT PRIMARY KEY,
+                account TEXT,
+                msg_id TEXT,
                 conv_id TEXT,
                 sender_id TEXT,
                 awe_type INTEGER,
                 ts INTEGER,
-                data TEXT
+                data TEXT,
+                client_id TEXT,
+                msg_index TEXT,
+                PRIMARY KEY (account, msg_id)
             )
         """)
-        columns = {row[1] for row in self._msg_db.execute("PRAGMA table_info(messages)")}
-        for column in ("client_id", "msg_index"):
-            if column not in columns:
-                self._msg_db.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
-        self._msg_db.execute("CREATE INDEX IF NOT EXISTS idx_conv ON messages(conv_id, ts)")
-        self._msg_db.execute("CREATE INDEX IF NOT EXISTS idx_client ON messages(client_id)")
-        self._msg_db.execute("CREATE INDEX IF NOT EXISTS idx_index ON messages(msg_index)")
-        self._msg_db.commit()
+        if columns and "account" not in columns:
+            extra = [c if c in columns else "NULL" for c in ("client_id", "msg_index")]
+            db.execute("INSERT INTO messages SELECT '', msg_id, conv_id, sender_id, awe_type, ts, data, "
+                       f"{', '.join(extra)} FROM old_messages ORDER BY rowid")
+            db.execute("DROP TABLE old_messages")
+        for name, column in (("idx_conv", "conv_id, ts"), ("idx_client", "client_id"), ("idx_index", "msg_index")):
+            db.execute(f"CREATE INDEX IF NOT EXISTS {name} ON messages({column})")
+        db.commit()
+        self._claim_old_messages()
+
+    def _claim_old_messages(self):
+        uid = self._own_user_id
+        if not uid:
+            return
+        try:
+            self._msg_db.execute(
+                "UPDATE OR IGNORE messages SET account = ? WHERE account = '' AND (conv_id LIKE ? OR conv_id LIKE ?)",
+                (uid, f"0:1:{uid}:%", f"0:1:%:{uid}"))
+            self._msg_db.commit()
+        except sqlite3.Error as e:
+            _log.warn("lttk", f"couldn't update the message cache: {e}")
 
     def _store_msg(self, *msgs: dict):
-        self._msg_db.executemany(
-            "INSERT OR REPLACE INTO messages(msg_id, conv_id, sender_id, awe_type, ts, data, client_id, msg_index)"
-            " VALUES (?,?,?,?,?,?,?,?)",
-            [(m["server_id"], m["conv_id"], m["sender_id"], m["awe_type"], m["time"],
-              json.dumps(m, default=str), m["client_msg_id"], m["msg_id"]) for m in msgs]
-        )
-        self._msg_db.execute(
-            "DELETE FROM messages WHERE rowid NOT IN (SELECT rowid FROM messages ORDER BY rowid DESC LIMIT ?)",
-            (_CACHE_LIMIT,))
-        self._msg_db.commit()
+        account = self._own_user_id
+        try:
+            self._msg_db.executemany(
+                "INSERT OR REPLACE INTO messages(account, msg_id, conv_id, sender_id, awe_type, ts, data, client_id, msg_index)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                [(account, m["server_id"], m["conv_id"], m["sender_id"], m["awe_type"], m["time"],
+                  json.dumps(m, default=str), m["client_msg_id"], m["msg_id"]) for m in msgs]
+            )
+            self._msg_db.execute(
+                "DELETE FROM messages WHERE account = ? AND rowid NOT IN"
+                " (SELECT rowid FROM messages WHERE account = ? ORDER BY rowid DESC LIMIT ?)",
+                (account, account, _CACHE_LIMIT))
+            self._msg_db.commit()
+        except (sqlite3.Error, OverflowError) as e:
+            self._msg_db.rollback()
+            _log.warn("lttk", f"couldn't save a message in the cache: {e}")
 
     def get_message(self, msg_id: str) -> dict | None:
         key = str(msg_id)
         if not key or key == "0":
             return None
-        row = self._msg_db.execute(
-            "SELECT data FROM messages WHERE msg_id = ? OR client_id = ? OR msg_index = ?", (key, key, key)
-        ).fetchone()
+        try:
+            row = self._msg_db.execute(
+                "SELECT data FROM messages WHERE account = ? AND (msg_id = ? OR client_id = ? OR msg_index = ?)",
+                (self._own_user_id, key, key, key)).fetchone()
+        except sqlite3.Error as e:
+            _log.warn("lttk", f"couldn't read the message cache: {e}")
+            row = None
         return json.loads(row[0]) if row else self._sent_echo.get(key)
 
     def get_messages(self, conv_id: str = "", limit: int = 50) -> list[dict]:
-        where, args = ("WHERE conv_id = ?", (conv_id, limit)) if conv_id else ("", (limit,))
+        where, args = ("AND conv_id = ?", (conv_id,)) if conv_id else ("", ())
         rows = self._msg_db.execute(
-            f"SELECT data FROM messages {where} ORDER BY ts DESC LIMIT ?", args).fetchall()
+            f"SELECT data FROM messages WHERE account = ? {where} ORDER BY ts DESC LIMIT ?",
+            (self._own_user_id, *args, limit)).fetchall()
         return [json.loads(r[0]) for r in rows]
 
-    def _forget_msg(self, server_id: str):
-        self._msg_db.execute("DELETE FROM messages WHERE msg_id = ?", (str(server_id),))
-        self._msg_db.commit()
+    def _forget(self, column: str, value: str):
+        try:
+            self._msg_db.execute(f"DELETE FROM messages WHERE account = ? AND {column} = ?", (self._own_user_id, str(value)))
+            self._msg_db.commit()
+        except sqlite3.Error as e:
+            self._msg_db.rollback()
+            _log.warn("lttk", f"couldn't delete from the message cache: {e}")
 
     def _mark_recalled(self, conv_id: str, server_id: str) -> dict | None:
         original = self.get_message(server_id)
@@ -205,7 +261,7 @@ class LttkClient:
             self._store_msg({**original, "kind": "recalled", "text": "", "content": "", "proto": {}, "recalled": True})
         last = self._convs.get(conv_id, {}).get("last_message")
         if last and last["server_id"] == str(server_id):
-            last.update(kind="recalled", text="", content="")
+            self._convs[conv_id]["last_message"] = {**last, "kind": "recalled", "text": "", "content": ""}
         return original
 
     def _remember_convs(self, convs: list[dict]):
@@ -222,21 +278,49 @@ class LttkClient:
         known = self._convs.get(conv_id)
         if known and known.get("short_id"):
             return known
-        if time.monotonic() - self._inbox_loaded_at > 60 or not self._inbox_loaded_at:
-            self._inbox_loaded_at = time.monotonic()
-            try:
-                await self._load_inbox()
-            except Exception as e:
-                _log.warn("lttk", f"couldn't load the inbox: {e}")
+        error = await self._ensure_inbox()
         known = self._convs.get(conv_id)
         if known and known.get("short_id"):
             return known
+        if strict and error:
+            raise http.TikTokError(f"couldn't load the chats: {error}")
         if strict:
             raise ValueError(f"unknown chat: {conv_id}")
         group = im.conv_type_of(conv_id) == 2
         return {"conv_id": conv_id, "inbox": im.INBOX_GROUPS if group else im.INBOX_PRIVATE,
                 "short_id": int(conv_id) if group and conv_id.isdigit() else _FALLBACK_SHORT_ID,
                 "last_index": 0, "badge": 0}
+
+    async def _ensure_inbox(self) -> str:
+        tries = self._inbox_tries
+        async with self._inbox_lock:
+            if self._inbox_loaded_at and time.monotonic() - self._inbox_loaded_at <= 60:
+                return ""
+            if self._inbox_tries != tries:
+                return self._inbox_error
+            try:
+                await self._load_inbox()
+            except Exception as e:
+                _log.warn("lttk", f"couldn't load the inbox: {e}")
+                self._inbox_tries += 1
+                self._inbox_error = str(e) or type(e).__name__
+                return self._inbox_error
+            self._inbox_loaded_at = time.monotonic()
+            return ""
+
+    async def _accepted_conv(self, conv_id: str, strict: bool = False) -> dict:
+        conv = await self._conv(conv_id, strict)
+        if "is_request" not in conv and im.conv_type_of(conv_id) == 1 and not config.AUTO_ACCEPT_REQUESTS:
+            try:
+                await self.get_requests()
+            except (http.TikTokError, OSError) as e:
+                _log.warn("lttk", f"couldn't check the message requests: {e}")
+            else:
+                conv = self._convs.get(conv_id, conv)
+                conv.setdefault("is_request", False)
+        if conv.get("is_request"):
+            raise ValueError("this chat is still a message request, accept it first")
+        return conv
 
     def _learn_conv(self, msg: dict, badge: int = 0):
         conv = self._convs.setdefault(msg["conv_id"], {
@@ -283,7 +367,7 @@ class LttkClient:
         if ok:
             self._accepted_strangers.add(conv_id)
             if conv_id in self._convs:
-                self._convs[conv_id]["is_request"] = False
+                self._convs[conv_id].update(is_request=False, inbox=im.INBOX_PRIVATE)
         return ok
 
     async def get_conversation(self, conv_id: str) -> dict:
@@ -305,6 +389,8 @@ class LttkClient:
 
     async def get_chat_with(self, user_id: str) -> str:
         user_id = str(user_id)
+        if not self._own_user_id:
+            raise SendError("not connected to TikTok")
         conv_id = "0:1:" + ":".join(sorted((self._own_user_id, user_id), key=int))
         try:
             await self._conv(conv_id, strict=True)
@@ -324,8 +410,7 @@ class LttkClient:
         await self._ws_request(im.CMD_DELETE_CHAT, conv, im.delete_chat_body(
             conv_id, conv["short_id"], conv["last_index"], conv["badge"]))
         self._convs.pop(conv_id, None)
-        self._msg_db.execute("DELETE FROM messages WHERE conv_id = ?", (conv_id,))
-        self._msg_db.commit()
+        self._forget("conv_id", conv_id)
 
     async def get_group(self, conv_id: str) -> dict:
         if im.conv_type_of(conv_id) != 2:
@@ -362,7 +447,10 @@ class LttkClient:
             raise http.TikTokError("TikTok didn't return the new group")
         self._remember_convs([conv])
         if name:
-            await self.edit_group(conv["conv_id"], name=name)
+            try:
+                await self.edit_group(conv["conv_id"], name=name)
+            except (http.TikTokError, SendError, OSError) as e:
+                _log.warn("lttk", f"the group {conv['conv_id']} was created, but it couldn't be named: {e}")
         return conv["conv_id"]
 
     async def _change_members(self, cmd: int, conv_id: str, user_ids: list[str]):
@@ -466,7 +554,7 @@ class LttkClient:
 
     async def _streak_loop(self):
         while True:
-            wanted = any(hasattr(p, "on_streak_expiring") for p in self._plugins.values())
+            wanted = self._listeners or any(hasattr(p, "on_streak_expiring") for p in self._plugins.values())
             if wanted and not self._streaks_loaded:
                 try:
                     await self._load_streaks()
@@ -539,13 +627,13 @@ class LttkClient:
 
     async def get_group_name(self, conv_id: str) -> str:
         name = self._convs.get(conv_id, {}).get("name")
-        if not name:
+        if not name and time.monotonic() - self._names_failed.get(conv_id, -60) >= 60:
             try:
                 name = (await self.get_conversation(conv_id))["name"]
+                self._names_failed.pop(conv_id, None)
             except Exception as e:
                 _log.warn("lttk", f"couldn't get the group's name: {e}")
-                self._convs.setdefault(conv_id, {"conv_id": conv_id, "last_index": 0, "badge": 0,
-                                                 "inbox": im.INBOX_GROUPS})["name"] = conv_id
+                self._names_failed[conv_id] = time.monotonic()
         return name or conv_id
 
     async def get_user(self, user_id: str) -> dict | None:
@@ -596,7 +684,10 @@ class LttkClient:
     async def _send_frame(self, cmd: int, inbox: int, body: bytes, **kwargs):
         if not self.websocket or not self.connected:
             raise SendError("not connected to TikTok")
-        await self.websocket.send(im.ws_frame(cmd, inbox, body, self._cookies, **kwargs))
+        try:
+            await self.websocket.send(im.ws_frame(cmd, inbox, body, self._cookies, **kwargs))
+        except ConnectionClosed:
+            raise SendError("the connection to TikTok was lost") from None
 
     async def _ws_request(self, cmd: int, conv: dict, body: bytes, timeout: float = 10):
         seq = im.next_seq()
@@ -617,8 +708,9 @@ class LttkClient:
     async def _send_content(self, conv_id: str, label: str, build, wait: float) -> tuple[int, str]:
         conv = await self._conv(conv_id)
         client_id = str(uuid.uuid4())
+        seq = im.next_seq()
         future = asyncio.get_running_loop().create_future()
-        self._pending[client_id] = future
+        self._pending[client_id], self._sending[seq] = future, client_id
         self._sent_echo[client_id] = {
             "conv_id": conv_id, "msg_type": 0, "server_id": "", "msg_id": 0,
             "client_id": client_id, "client_msg_id": client_id, "own": True,
@@ -626,7 +718,7 @@ class LttkClient:
         while len(self._sent_echo) > _CACHE_LIMIT:
             self._sent_echo.pop(next(iter(self._sent_echo)))
         try:
-            await self._send_frame(im.CMD_SEND, conv["inbox"], build(conv["short_id"], client_id))
+            await self._send_frame(im.CMD_SEND, conv["inbox"], build(conv["short_id"], client_id), seq=seq)
             _log.info("send", f"[{conv_id}] {label}")
             self._typing_sent.pop(conv_id, None)
             if wait <= 0:
@@ -638,6 +730,7 @@ class LttkClient:
                 return 0, client_id
         finally:
             self._pending.pop(client_id, None)
+            self._sending.pop(seq, None)
 
     def _confirm(self, client_id: str, server_id: int, index: str = "", error: str = ""):
         echo = self._sent_echo.get(client_id)
@@ -686,19 +779,19 @@ class LttkClient:
         return await self._send_content(
             conv_id, f"<profile @{user['uniqueId']}>", lambda sid, cid: im.profile_body(conv_id, sid, user, cid), wait)
 
-    async def send_photo(self, conv_id: str, photo: bytes | str, *, wait: float = 10) -> tuple[int, str]:
-        if isinstance(photo, str):
-            with open(photo, "rb") as f:
-                photo = f.read()
-        uploaded = await self._run(upload.upload_photo, photo, self._cookies)
+    @classmethod
+    async def _file_bytes(cls, source: bytes | str | os.PathLike) -> bytes:
+        if isinstance(source, (str, os.PathLike)):
+            return await cls._run(pathlib.Path(source).read_bytes)
+        return bytes(source)
+
+    async def send_photo(self, conv_id: str, photo: bytes | str | os.PathLike, *, wait: float = 10) -> tuple[int, str]:
+        uploaded = await self._run(upload.upload_photo, await self._file_bytes(photo), self._cookies)
         return await self._send_content(
             conv_id, "<photo>", lambda sid, cid: upload.photo_body(conv_id, sid, uploaded, cid), wait)
 
-    async def send_video_file(self, conv_id: str, video: bytes | str, *, wait: float = 15) -> tuple[int, str]:
-        if isinstance(video, str):
-            with open(video, "rb") as f:
-                video = f.read()
-        uploaded = await self._run(upload.upload_video, video, self._cookies)
+    async def send_video_file(self, conv_id: str, video: bytes | str | os.PathLike, *, wait: float = 15) -> tuple[int, str]:
+        uploaded = await self._run(upload.upload_video, await self._file_bytes(video), self._cookies)
         return await self._send_content(
             conv_id, "<video>", lambda sid, cid: upload.video_body(conv_id, sid, uploaded, cid), wait)
 
@@ -724,11 +817,6 @@ class LttkClient:
         return await self._send_content(
             conv_id, f"<LIVE of @{user['uniqueId']}>", lambda sid, cid: im.live_body(conv_id, sid, user, cid), wait)
 
-    @staticmethod
-    def _not_a_request(conv: dict):
-        if conv.get("is_request"):
-            raise ValueError("this chat is still a message request, accept it first")
-
     async def _set_reaction(self, msg: dict | None, conv_id: str, msg_type: int, emoji: str, remove: bool):
         if msg is not None:
             conv_id = conv_id or msg["conv_id"]
@@ -736,8 +824,7 @@ class LttkClient:
         if not msg_type:
             raise ValueError("the message to react to has no server id")
         client_id = (msg or self.get_message(str(msg_type)) or {}).get("client_msg_id") or str(uuid.uuid4())
-        conv = await self._conv(conv_id)
-        self._not_a_request(conv)
+        conv = await self._accepted_conv(conv_id)
         await self._send_frame(im.CMD_REACT, conv["inbox"], im.reaction_body(
             conv_id, conv["short_id"], msg_type, client_id, emoji, self._own_user_id, remove))
 
@@ -762,7 +849,7 @@ class LttkClient:
     async def delete_message(self, conv_id: str = "", msg_type: int = 0, short_id: int = 0,
                              *, msg: dict | None = None):
         _, server_id = await self._remove_message(im.delete_message, msg, conv_id, msg_type)
-        self._forget_msg(server_id)
+        self._forget("msg_id", server_id)
 
     async def delete_message_everyone(self, conv_id: str = "", msg_type: int = 0, msg_id: int = 0,
                                       *, msg: dict | None = None):
@@ -776,8 +863,7 @@ class LttkClient:
         last = self._typing_sent.get(conv_id)
         if (typing and last and now - last < 3) or (not typing and not last):
             return
-        conv = await self._conv(conv_id)
-        self._not_a_request(conv)
+        conv = await self._accepted_conv(conv_id)
         await self._send_frame(im.CMD_TYPING, conv["inbox"], im.typing_body(conv_id, conv["short_id"], typing))
         if typing:
             self._typing_sent[conv_id] = now
@@ -786,8 +872,7 @@ class LttkClient:
 
     async def mark_read(self, conv_id: str = "", *, msg: dict | None = None):
         conv_id = conv_id or (msg or {}).get("conv_id", "")
-        conv = await self._conv(conv_id, strict=True)
-        self._not_a_request(conv)
+        conv = await self._accepted_conv(conv_id, strict=True)
         if not conv["last_index"]:
             raise ValueError(f"no known messages in {conv_id}")
         await self._send_frame(im.CMD_MARK_READ, conv["inbox"], im.mark_read_body(
@@ -795,14 +880,29 @@ class LttkClient:
         conv["unread"] = 0
 
     async def _get_file(self, url: str, cookies: dict | None = None) -> bytes:
-        status, _, data = await self._run(http.request, "GET", url, {
+        status, headers, data = await self._run(http.download, url, {
             "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors",
-        }, cookies=cookies if media.is_tiktok_url(url) else None, timeout=60)
+        }, cookies)
         if status not in (200, 206) or not data:
             raise http.TikTokError(f"download failed: HTTP {status}")
+        if headers.get("content-type", "").startswith(("text/html", "application/json")):
+            raise http.TikTokError("download failed: TikTok answered with a page instead of the file")
         return data
 
+    async def _get_any(self, urls: list[str]) -> bytes:
+        error: Exception = http.TikTokError("download failed: there is no address")
+        for url in urls[:4]:
+            try:
+                return await self._get_file(url, self._cookies)
+            except (http.TikTokError, OSError) as e:
+                error = e
+        raise error
+
     async def download(self, msg: dict) -> tuple[bytes, str] | None:
+        result = await self._download(msg)
+        return (result[0], re.sub(r"[^A-Za-z0-9._-]", "_", result[1])) if result else None
+
+    async def _download(self, msg: dict) -> tuple[bytes, str] | None:
         awe = msg.get("awe_type", 0)
         if awe == 1805:
             url = msg.get("sticker_url")
@@ -816,44 +916,42 @@ class LttkClient:
             return (await self._get_file(url), f"{msg['server_id']}.webp") if url else None
 
         if awe in (1802, 1803):
-            field = "image_url" if awe == 1802 else "video_url"
-            if not msg.get(field):
-                msg = await self.fetch_message(msg)
-                if not msg or not msg.get(field):
-                    return None
-            if awe == 1803:
-                return await self._get_file(msg["video_url"], self._cookies), f"{msg['server_id']}.mp4"
-            data = await self._run(media.fetch_image, msg["image_url"], msg["image_key"],
-                                   self._own_user_id, self._cookies)
-            return data, f"{msg['server_id']}.{media.image_extension(data)}"
+            if msg.get("image_url" if awe == 1802 else "video_url"):
+                try:
+                    return await self._download_media(msg)
+                except (http.TikTokError, OSError, ValueError) as e:
+                    _log.info("lttk", f"asking TikTok for a new link ({e})")
+            return await self._download_media(await self.fetch_message(msg) or {})
 
         if awe in (800, 810) and msg.get("video_id"):
             return await self.download_item(msg["video_id"])
         return None
 
+    async def _download_media(self, msg: dict) -> tuple[bytes, str] | None:
+        if msg.get("video_url"):
+            return await self._get_file(msg["video_url"], self._cookies), f"{msg['server_id']}.mp4"
+        if msg.get("image_url"):
+            data = await self._run(media.fetch_image, msg["image_url"], msg["image_key"],
+                                   self._own_user_id, self._cookies)
+            return data, f"{msg['server_id']}.{media.image_extension(data)}"
+        return None
+
     async def download_item(self, item_id: str) -> tuple[bytes, str] | None:
         detail = await self._run(api.get_item_detail, item_id, self._cookies)
-        item = detail.get("itemInfo", {}).get("itemStruct", {})
+        item = (detail.get("itemInfo") or {}).get("itemStruct") or {}
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", str(item_id))
         images = (item.get("imagePost") or {}).get("images") or []
         if images:
-            urls = [i["imageURL"]["urlList"][0] for i in images]
-            files = await asyncio.gather(*(self._get_file(u, self._cookies) for u in urls))
+            files = await asyncio.gather(*(self._get_any((i.get("imageURL") or {}).get("urlList") or []) for i in images))
             if len(files) == 1:
-                return files[0], f"{item_id}.{media.image_extension(files[0])}"
+                return files[0], f"{name}.{media.image_extension(files[0])}"
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w") as z:
                 for i, data in enumerate(files, 1):
-                    z.writestr(f"{item_id}_{i}.{media.image_extension(data)}", data)
-            return buf.getvalue(), f"{item_id}.zip"
-        error = None
-        for url in media.video_urls(item.get("video", {})):
-            try:
-                return await self._get_file(url, self._cookies), f"{item_id}.mp4"
-            except (http.TikTokError, OSError) as e:
-                error = e
-        if error:
-            raise error
-        return None
+                    z.writestr(f"{name}_{i}.{media.image_extension(data)}", data)
+            return buf.getvalue(), f"{name}.zip"
+        urls = media.video_urls(item.get("video") or {})
+        return (await self._get_any(urls), f"{name}.mp4") if urls else None
 
     _proto_to_dict = staticmethod(messages.proto_to_dict)
 
@@ -861,7 +959,7 @@ class LttkClient:
         while True:
             try:
                 raw = await self.websocket.recv()
-            except websockets.exceptions.ConnectionClosed:
+            except ConnectionClosed:
                 _log.warn("lttk", "connection closed")
                 return
             if not isinstance(raw, bytes):
@@ -895,7 +993,9 @@ class LttkClient:
 
     def _on_send_result(self, resp, body):
         status, check = resp.int(3), body.int(5)
-        client_id = body.str(4).lower() or next(iter(self._pending), "")
+        client_id = body.str(4).lower() or self._sending.get(resp.int(2), "")
+        if not client_id and len(self._pending) == 1:
+            client_id = next(iter(self._pending))
         error = ""
         if status or check:
             detail = body.str(6) or resp.str(4)
@@ -1101,22 +1201,38 @@ class LttkClient:
 
     async def _display_name(self, user_id: str) -> str:
         user = await self.get_user(user_id)
-        return f"{user['nick_name']} (@{user['unique_id']})" if user else user_id
+        return f"{user.get('nick_name') or user_id} (@{user.get('unique_id', '')})" if user else user_id
 
     async def _handle_of(self, user_id: str) -> str:
         user = await self.get_user(user_id) if user_id else None
-        return f"@{user['unique_id']}" if user else f"@{user_id}"
+        return f"@{(user or {}).get('unique_id') or user_id}"
+
+    async def _accept_sender(self, conv_id: str):
+        if conv_id in self._accepted_strangers or time.monotonic() < self._accept_retry.get(conv_id, 0):
+            return
+        try:
+            accepted = await self.accept_request(conv_id)
+        except Exception as e:
+            _log.warn("lttk", f"couldn't accept the chat {conv_id}: {e}")
+            accepted = False
+        if accepted:
+            self._accept_retry.pop(conv_id, None)
+        else:
+            self._accept_retry[conv_id] = time.monotonic() + 60
 
     async def _dispatch(self, msg: dict):
-        try:
-            await self._log_msg(msg)
-        except Exception as e:
-            _log.error("lttk", f"error logging a message: {e}")
         conv_id = msg["conv_id"]
-        if config.AUTO_ACCEPT_REQUESTS and not msg["is_group"] and conv_id not in self._accepted_strangers:
-            self._accepted_strangers.add(conv_id)
-            await self.accept_request(conv_id)
-        self._emit("message", msg)
+        lock = self._chat_locks.get(conv_id)
+        if lock is None:
+            lock = self._chat_locks[conv_id] = asyncio.Lock()
+        async with lock:
+            try:
+                await self._log_msg(msg)
+            except Exception as e:
+                _log.error("lttk", f"error logging a message: {e}")
+            if config.AUTO_ACCEPT_REQUESTS and not msg["is_group"]:
+                await self._accept_sender(conv_id)
+            self._emit("message", msg)
         await self._call_plugins("on_message", msg)
 
     async def _dispatch_reaction(self, rxn: dict):
@@ -1176,7 +1292,7 @@ class LttkClient:
         while True:
             try:
                 await self.websocket.send("hi")
-            except websockets.exceptions.ConnectionClosed:
+            except ConnectionClosed:
                 return
             await asyncio.sleep(10)
 
@@ -1221,9 +1337,10 @@ class LttkClient:
         await self._run(self._logout_and_delete)
 
     async def _console(self):
+        lines = console.listen()
         while True:
-            line = await self._run(sys.stdin.readline)
-            if not line:
+            line = await lines.get()
+            if line is None:
                 await asyncio.Event().wait()
             cmd = line.strip().lower()
             if cmd == "stop":
@@ -1250,37 +1367,66 @@ class LttkClient:
         return False
 
     async def _login(self) -> bool:
-        from .qrlogin import _stop_event, run as qr_run
+        from .qrlogin import run as qr_run
         self.needs_login = True
         self._emit("status", self.status())
+        stop = threading.Event()
         try:
-            username = await self._run(qr_run)
+            username = await self._run(qr_run, None, stop, self._active_session if self._managed else "")
         except (KeyboardInterrupt, asyncio.CancelledError):
-            _stop_event.set()
+            stop.set()
             raise
-        if not username or not self._load_session(username):
+        if not username:
             return False
+        if self._managed and username != self._active_session:
+            _log.warn("lttk", f"the QR of {self._active_session} was scanned with the account {username}")
+            self.logged_in_as = username
+            return False
+        if username != self._active_session:
+            for known in (self._convs, self._streaks, self._accepted_strangers, self._accept_retry, self._user_cache):
+                known.clear()
+            self._inbox_loaded_at = 0.0
+        if not self._load_session(username):
+            return False
+        self._own_user_id = ""
         self.needs_login = False
         return True
 
     async def _check_session(self) -> bool:
-        try:
-            reason = await self._run(api.session_expired, self._cookies)
-            if reason:
-                _log.warn("lttk", f"TikTok closed this session: {reason}")
-                return False
-            self._own_user_id = await self._run(api.get_own_user_id, self._cookies)
-            profiles = await self._run(api.get_user_profiles, [self._own_user_id], self._cookies)
-            p = profiles[0] if profiles else {}
-            _log.ok("lttk", f"connected as: {p.get('nick_name', '')} (@{p.get('unique_id', '')}) [{self._own_user_id}]")
-        except Exception as e:
-            if "Login expired" in str(e):
-                _log.warn("lttk", "session expired or invalid")
-                return False
-            _log.warn("lttk", f"couldn't verify session ({e}), continuing...")
+        self._own_user_id = http.own_uid_from_cookies(self._cookies) or self._own_user_id
+        delay = 5
+        while True:
+            try:
+                reason = await self._run(api.session_expired, self._cookies)
+                if reason:
+                    _log.warn("lttk", f"TikTok closed this session: {reason}")
+                    return False
+                self._own_user_id = await self._run(api.get_own_user_id, self._cookies)
+                profiles = await self._run(api.get_user_profiles, [self._own_user_id], self._cookies)
+                p = profiles[0] if profiles else {}
+                _log.ok("lttk", f"connected as: {p.get('nick_name', '')} (@{p.get('unique_id', '')}) [{self._own_user_id}]")
+                break
+            except Exception as e:
+                if "Login expired" in str(e):
+                    _log.warn("lttk", "session expired or invalid")
+                    return False
+                if self._own_user_id:
+                    _log.warn("lttk", f"couldn't verify session ({e}), continuing...")
+                    break
+                _log.warn("lttk", f"couldn't verify session ({e}), trying again in {delay}s...")
+                await asyncio.sleep(delay)
+                delay = min(60, delay * 2)
+        self._claim_old_messages()
         return True
 
     async def run(self):
+        try:
+            await self._run_forever()
+        finally:
+            for task in list(self._tasks):
+                task.cancel()
+
+    async def _run_forever(self):
         while True:
             try:
                 if not self._cookies.get("sessionid") and not self._load_session():
@@ -1333,6 +1479,12 @@ class LttkClient:
                 self._typing_now.clear()
                 self._group_refresh.clear()
                 self.websocket = None
+                for future in self._pending.values():
+                    if not future.done():
+                        future.set_result(0)
+                for future in self._requests.values():
+                    if not future.done():
+                        future.set_exception(SendError("the connection to TikTok was lost"))
             failures = 0 if time.monotonic() - started > 60 else failures + 1
             delay = min(60, 3 * 2 ** min(failures, 5))
             _log.warn("lttk", f"connection lost{reason}, reconnecting in {delay}s...")
@@ -1341,9 +1493,8 @@ class LttkClient:
                 raise _BotRestart()
 
     async def _serve(self):
-        for name, plugin in list(self._plugins.items()):
-            if hasattr(plugin, "on_start"):
-                self._spawn(self._start_plugin(name, plugin))
+        starting = [self._spawn(self._start_plugin(name, plugin))
+                    for name, plugin in list(self._plugins.items()) if hasattr(plugin, "on_start")]
         tasks = [asyncio.create_task(c) for c in (
             self._receiver(), self._heartbeat(), self._watch_plugins(), self._stranger_loop(), self._streak_loop(),
             *([] if self._managed else [self._console()]),
@@ -1353,7 +1504,7 @@ class LttkClient:
             for t in done:
                 t.result()
         finally:
-            for t in tasks:
+            for t in [*tasks, *starting]:
                 t.cancel()
 
     async def _start_plugin(self, name: str, plugin):
