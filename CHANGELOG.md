@@ -1,6 +1,64 @@
 # Changelog
 
-## [Unreleased]
+## 2026-12-24
+
+### Added
+- Local HTTP + WebSocket API (`python main.py --api`): sessions, conversations, history, sending, reactions, downloads and real-time events, protected by a token (#3, thanks @SeremTitus for the idea and the prototype)
+- Groups: `on_group_event` hook (created, added, joined, join requests, removed, left, admin, demoted, owner, renamed, photo, description, background, settings...), `get_group` with description, owner, the bot's role, creation date and member limit, and members sorted by role with their avatar
+- Sending photos (`send_photo`) and videos (`send_video_file`) from your disk, GIFs (`send_gif`) and sounds (`send_music`)
+- `get_following`, `fetch_message`, `get_chat_with` and `delete_conversation`
+- Group management: `create_group`, `add_members`, `remove_members`, `set_admin`, `transfer_group`, `edit_group` (name and description), `set_group_nickname`, `leave_group`, `dissolve_group`, `get_join_requests` and `answer_join_request`. `read_group_link` tells which group an invite link belongs to
+- Mentions: `mentions`, `mentions_me` and `mentions_all` in messages, and `send_message(..., mentions={name: uid})` to tag people or the whole group
+- `on_pin` hook for pinned messages
+- `get_conversation` reads one chat without loading the whole inbox, `who_is_typing` tells who is writing
+- Names, members, pinned, muted and unread stay up to date when they change from the phone or by other people
+- Hooks `on_typing`, `on_read`, `on_streak` and `on_streak_expiring`
+- Streaks: days, level, whether today is done and time left, updated in real time, plus the `/streak` command
+- Conversations include `starred`, `blocked`, `streak` and `last_message`
+- `on_delete` gets the message that was unsent, if it was in the cache
+- Bot methods: `send_typing`, `mark_read`, `get_read_index`, `send_profile`, `get_requests`, `accept_request`, `get_group_members`, `set_pinned`, `set_muted`, `unblock_user`, `get_streaks`, `get_streak`, `is_seen`, `send_live`, `get_profile`, `search_users`, `is_live`, `download_item`, `fetch_history_page`
+- Polls (with an `on_poll_vote` hook), GIFs, group invitations and streak pet invitations are decoded
+- Photos and videos sent in chats: decoded and downloaded by `bot.download(msg)`, photos also decrypted. Photo posts can be downloaded too
+- `msg` fields: `kind`, `server_id`, `client_msg_id`, `own`, `time`, `reactions`, `content`, `image_*`, `call_*`, `profile_username`
+- System messages now have text
+- 2FA: choose between SMS, email or password, and ask for the code again
+- `AUTO_ACCEPT_REQUESTS` in `config.py`
+- `python main.py cookies` also takes a `name=value; name=value` line, and imported sessions are saved under the account's username
+- Offline test suite in `tests/`
+
+### Changed
+- Request signing updated to webmssdk 5.3.3, checked byte by byte against signatures made by tiktok.com
+- `send_message`, `send_video` and `send_profile` wait for TikTok's confirmation (5 s at most, `wait=0` to skip it), return `(server_id, client_id)` and raise `SendError` when TikTok refuses the message
+- `delete_message_everyone` really unsends the message (only the bot's own, up to 24 h) and `delete_message` removes it on your side. Both update the local cache and raise an error if TikTok refuses
+- Reactions, typing and read receipts are not sent to message requests that haven't been accepted
+- History messages have the same fields as live ones: `msg_id` is the position in the chat and `server_id` / `msg_type` the message ID
+- `on_typing` fires when someone starts and stops, not every few seconds
+- Group events come from TikTok's own notices (`kind` = `group_event`) instead of the internal `50001` commands. `group_added` and `group_removed` keep working
+- Each account connects with its own device id instead of a token shared by everyone
+- `plugins/videodl.py` and `plugins/stickerdl.py` are now `plugins/download.py`, and files go to `downloads/`
+- `core/proto.py` was replaced by `core/pb.py`, `core/im.py` and `core/messages.py`
+- New dependencies: `curl_cffi` and `aiohttp`. `stealth-requests` is gone
+
+### Fixed
+- The bot answered every shared video with "downloading..." and errors nobody asked for. Now it only downloads when someone replies with `/dl` (#4)
+- Error details and local file paths are no longer sent to the chat
+- `get_conversations()` only returned groups, so `get_private_chats()` was always empty
+- `unread` was the total number of messages in the chat
+- Reactions and deletions in groups were never detected
+- `/dl` and `get_message()` couldn't find quoted messages that had arrived live
+- Video downloads failed with HTTP 403 when TikTok rejected the main address; now the mirrors are tried
+- `get_item()`, `get_music()` and downloads ignored the session's cookies
+- An error in one message, or an `on_start` that finished, dropped the connection
+- Reconnecting waits longer after each failure instead of retrying every 5 s
+- The WebSocket connection didn't verify TikTok's certificate
+- `stop` with saved accounts restarted them a few seconds later
+- Without a terminal (service, `nohup`) the console loop used 100% CPU
+- A failed login is not retried in a loop, which got accounts rate limited
+
+### Removed
+- Voice note downloads: TikTok doesn't give the audio to the web client, so it never worked
+
+## 2026-10-12
 
 ### Added
 - `qrlogin.py`: 2FA support for QR login, now handles it when TikTok asks to verify your identity

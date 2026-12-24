@@ -6,3 +6,5 @@ session/
 .vscode/
 messages.db
 stickers/
+downloads/
+.api_token

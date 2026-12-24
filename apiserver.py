@@ -1,0 +1,432 @@
+import asyncio
+import hmac
+import json
+import os
+import secrets
+
+from aiohttp import WSMsgType, web
+
+from . import log as _log
+from .client import SendError
+from .core.http import TikTokError
+
+_TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".api_token")
+_EVENTS = ("status", "message", "sent", "reaction", "delete", "group_event", "poll_vote", "pin", "typing", "read",
+           "streak", "streak_expiring", "log")
+_MAX_UPLOAD = 100 * 2**20
+_CORS = {
+    "Access-Control-Allow-Origin":  "*",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Session",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+}
+
+
+def load_token() -> str:
+    token = os.environ.get("RELTTK_API_TOKEN", "").strip()
+    if token:
+        return token
+    try:
+        with open(_TOKEN_FILE, encoding="utf-8") as f:
+            token = f.read().strip()
+    except FileNotFoundError:
+        pass
+    if not token:
+        token = secrets.token_urlsafe(32)
+        with open(os.open(_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            f.write(token)
+    return token
+
+
+def _clean(value):
+    if isinstance(value, dict):
+        return {k: _clean(v) for k, v in value.items() if k != "proto"}
+    if isinstance(value, (list, tuple)):
+        return [_clean(v) for v in value]
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) > 2**53:
+        return str(value)
+    return value
+
+
+def _reply(status: int = 200, **data) -> web.Response:
+    return web.json_response({"ok": status < 400, **_clean(data)}, status=status,
+                             dumps=lambda o: json.dumps(o, ensure_ascii=False, default=str))
+
+
+class BadRequest(ValueError):
+    pass
+
+
+class ApiServer:
+    def __init__(self, manager, token: str):
+        self._manager = manager
+        self._token = token
+        self._queues: dict[asyncio.Queue, set[str]] = {}
+        self._loop = asyncio.get_running_loop()
+        self._runner: web.AppRunner | None = None
+
+    def app(self) -> web.Application:
+        app = web.Application(middlewares=[self._middleware], client_max_size=_MAX_UPLOAD)
+        app.add_routes([
+            web.get("/health", self.health),
+            web.get("/api/events", self.events),
+            web.get("/api/sessions", self.sessions),
+            web.post("/api/sessions/{name}/start", self.session_start),
+            web.post("/api/sessions/{name}/stop", self.session_stop),
+            web.get("/api/conversations", self.conversations),
+            web.get("/api/conversations/info", self.info),
+            web.get("/api/conversations/members", self.members),
+            web.get("/api/conversations/join-requests", self.join_requests),
+            web.post("/api/conversations/join-requests", self.answer_join),
+            web.post("/api/conversations/edit", self.edit),
+            web.post("/api/conversations/create", self.create),
+            web.post("/api/conversations/members", self.change_members),
+            web.post("/api/conversations/admin", self.admin),
+            web.post("/api/conversations/{action:leave|dissolve|delete}", self.close_chat),
+            web.post("/api/conversations/transfer", self.transfer),
+            web.post("/api/conversations/nickname", self.nickname),
+            web.post("/api/conversations/open", self.open_chat),
+            web.post("/api/conversations/{action:accept|pin|mute|read|typing}", self.conversation_action),
+            web.get("/api/streaks", self.streaks),
+            web.get("/api/messages", self.messages),
+            web.get("/api/messages/history", self.history),
+            web.get("/api/messages/download", self.download),
+            web.post("/api/messages/send", self.send),
+            web.post("/api/messages/{kind:photo|video}", self.upload),
+            web.post("/api/messages/react", self.react),
+            web.post("/api/messages/delete", self.delete),
+            web.get("/api/users/{user_id}", self.user),
+            web.post("/api/users/{user_id}/block", self.block),
+            web.get("/api/profiles/{username}", self.profile),
+            web.get("/api/items/{item_id}", self.item),
+            web.get("/api/music/{music_id}", self.music),
+        ])
+        return app
+
+    async def start(self, host: str, port: int):
+        self._runner = web.AppRunner(self.app(), access_log=None)
+        await self._runner.setup()
+        await web.TCPSite(self._runner, host, port).start()
+        _log.sinks.append(self._on_log)
+
+    async def stop(self):
+        if self._on_log in _log.sinks:
+            _log.sinks.remove(self._on_log)
+        if self._runner:
+            await self._runner.cleanup()
+
+    def _authorized(self, request: web.Request) -> bool:
+        header = request.headers.get("Authorization", "")
+        given = header[7:] if header.startswith("Bearer ") else ""
+        if not given and request.path == "/api/events":
+            given = request.query.get("token", "")
+        return hmac.compare_digest(given.encode(), self._token.encode())
+
+    @web.middleware
+    async def _middleware(self, request: web.Request, handler):
+        if request.method == "OPTIONS":
+            return web.Response(status=204, headers=_CORS)
+        if request.path != "/health" and not self._authorized(request):
+            resp = _reply(401, error="missing or wrong token")
+        else:
+            try:
+                resp = await handler(request)
+            except web.HTTPException as e:
+                resp = _reply(e.status, error=e.reason)
+            except ValueError as e:
+                resp = _reply(400, error=str(e))
+            except (SendError, TikTokError, OSError) as e:
+                resp = _reply(502, error=str(e))
+            except Exception as e:
+                _log.error("api", f"{request.method} {request.path}: {type(e).__name__}: {e}")
+                resp = _reply(500, error="internal error, see the bot's console")
+        if not resp.prepared:
+            resp.headers.update(_CORS)
+        return resp
+
+    def _client(self, request: web.Request):
+        name = request.query.get("session") or request.headers.get("X-Session")
+        clients = self._manager.clients
+        if name:
+            if name not in clients:
+                raise web.HTTPNotFound(reason=f"session not running: {name}")
+            return clients[name]
+        if len(clients) != 1:
+            raise BadRequest("choose a session with ?session=<name>" if clients else "no session is running")
+        return next(iter(clients.values()))
+
+    @staticmethod
+    async def _body(request: web.Request, *required: str) -> dict:
+        try:
+            data = await request.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise BadRequest("the body must be a JSON object")
+        for key in required:
+            if data.get(key) in (None, ""):
+                raise BadRequest(f"{key} is required")
+        return data
+
+    @staticmethod
+    def _int(request: web.Request, key: str, default: int, top: int) -> int:
+        value = request.query.get(key, str(default))
+        if not value.isdigit():
+            raise BadRequest(f"{key} must be a number")
+        return min(int(value), top)
+
+    @staticmethod
+    def _query(request: web.Request, key: str) -> str:
+        value = request.query.get(key, "")
+        if not value:
+            raise BadRequest(f"{key} is required")
+        return value
+
+    @staticmethod
+    def _cached(client, message_id) -> dict:
+        msg = client.get_message(str(message_id))
+        if not msg:
+            raise web.HTTPNotFound(reason="message not in the local cache, load it with /api/messages/history")
+        return msg
+
+    def publish(self, session: str, event: str, data: dict):
+        payload = None
+        for queue, wanted in self._queues.items():
+            if event not in wanted:
+                continue
+            payload = payload or json.dumps({"event": event, "session": session, "data": _clean(data)},
+                                            ensure_ascii=False, default=str)
+            if not queue.full():
+                queue.put_nowait(payload)
+
+    def _on_log(self, level: str, tag: str, text: str):
+        self._loop.call_soon_threadsafe(self.publish, "", "log", {"level": level, "tag": tag, "text": text})
+
+    async def events(self, request: web.Request) -> web.StreamResponse:
+        wanted = set(filter(None, request.query.get("events", "").split(","))) or set(_EVENTS)
+        if wanted - set(_EVENTS):
+            raise BadRequest(f"unknown events, use: {', '.join(_EVENTS)}")
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+        queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
+        self._queues[queue] = wanted
+        if "status" in wanted:
+            for client in self._manager.clients.values():
+                queue.put_nowait(json.dumps({"event": "status", "session": client.status()["session"],
+                                             "data": client.status()}))
+
+        async def _writer():
+            while True:
+                await ws.send_str(await queue.get())
+
+        writer = asyncio.create_task(_writer())
+        try:
+            async for incoming in ws:
+                if incoming.type == WSMsgType.ERROR:
+                    break
+        finally:
+            writer.cancel()
+            self._queues.pop(queue, None)
+        return ws
+
+    async def health(self, request):
+        return _reply(service="relttk")
+
+    async def sessions(self, request):
+        return _reply(sessions=self._manager.status())
+
+    async def session_start(self, request):
+        name = request.match_info["name"]
+        if not self._manager.start(name):
+            raise web.HTTPNotFound(reason=f"no saved session: {name}")
+        return _reply(session=name)
+
+    async def session_stop(self, request):
+        name = request.match_info["name"]
+        if not self._manager.stop(name):
+            raise web.HTTPNotFound(reason=f"session not running: {name}")
+        return _reply(session=name)
+
+    async def conversations(self, request):
+        client = self._client(request)
+        kind = request.query.get("type", "all")
+        getters = {"all": client.get_conversations, "private": client.get_private_chats,
+                   "groups": client.get_groups, "requests": client.get_requests}
+        if kind not in getters:
+            raise BadRequest(f"type must be one of: {', '.join(getters)}")
+        return _reply(conversations=await getters[kind]())
+
+    async def info(self, request):
+        client, conv_id = self._client(request), self._query(request, "conv_id")
+        get = client.get_conversation if conv_id.startswith("0:1:") else client.get_group
+        return _reply(conversation=await get(conv_id))
+
+    async def members(self, request):
+        return _reply(members=await self._client(request).get_group_members(self._query(request, "conv_id")))
+
+    async def join_requests(self, request):
+        return _reply(requests=await self._client(request).get_join_requests(self._query(request, "conv_id")))
+
+    async def answer_join(self, request):
+        client, body = self._client(request), await self._body(request, "request_id")
+        await client.answer_join_request(str(body["request_id"]), bool(body.get("value", True)))
+        return _reply()
+
+    @staticmethod
+    def _uids(body: dict, key: str) -> list[str]:
+        uids = body.get(key) or []
+        if not isinstance(uids, list) or not all(str(u).isdigit() for u in uids):
+            raise BadRequest(f"{key} must be a list of user ids")
+        return [str(u) for u in uids]
+
+    async def create(self, request):
+        client, body = self._client(request), await self._body(request, "members")
+        return _reply(conv_id=await client.create_group(self._uids(body, "members"), str(body.get("name") or "")))
+
+    async def change_members(self, request):
+        client, body = self._client(request), await self._body(request, "conv_id")
+        add, remove = self._uids(body, "add"), self._uids(body, "remove")
+        if not add and not remove:
+            raise BadRequest("add or remove is required")
+        failed = await client.remove_members(str(body["conv_id"]), remove) if remove else []
+        failed += await client.add_members(str(body["conv_id"]), add) if add else []
+        return _reply(failed=failed)
+
+    async def admin(self, request):
+        client, body = self._client(request), await self._body(request, "conv_id", "user_id")
+        await client.set_admin(str(body["conv_id"]), str(body["user_id"]), bool(body.get("value", True)))
+        return _reply()
+
+    async def close_chat(self, request):
+        client, body = self._client(request), await self._body(request, "conv_id")
+        await {"leave": client.leave_group, "dissolve": client.dissolve_group,
+               "delete": client.delete_conversation}[request.match_info["action"]](str(body["conv_id"]))
+        return _reply()
+
+    async def transfer(self, request):
+        client, body = self._client(request), await self._body(request, "conv_id", "user_id")
+        await client.transfer_group(str(body["conv_id"]), str(body["user_id"]))
+        return _reply()
+
+    async def nickname(self, request):
+        client, body = self._client(request), await self._body(request, "conv_id")
+        await client.set_group_nickname(str(body["conv_id"]), str(body.get("nickname") or ""))
+        return _reply()
+
+    async def open_chat(self, request):
+        client, body = self._client(request), await self._body(request, "user_id")
+        if not str(body["user_id"]).isdigit():
+            raise BadRequest("user_id must be a user id")
+        return _reply(conv_id=await client.get_chat_with(str(body["user_id"])))
+
+    async def edit(self, request):
+        client, body = self._client(request), await self._body(request, "conv_id")
+        changes = {k: str(body[k]) for k in ("name", "description") if body.get(k) is not None}
+        await client.edit_group(str(body["conv_id"]), **changes)
+        return _reply()
+
+    async def streaks(self, request):
+        return _reply(streaks=await self._client(request).get_streaks())
+
+    async def conversation_action(self, request):
+        client, body = self._client(request), await self._body(request, "conv_id")
+        conv_id, action, on = str(body["conv_id"]), request.match_info["action"], bool(body.get("value", True))
+        if action == "read":
+            await client.mark_read(conv_id)
+        elif action == "typing":
+            await client.send_typing(conv_id, on)
+        else:
+            done = await {"accept": lambda: client.accept_request(conv_id),
+                          "pin":    lambda: client.set_pinned(conv_id, on),
+                          "mute":   lambda: client.set_muted(conv_id, on)}[action]()
+            if not done:
+                return _reply(502, error="TikTok didn't apply the change")
+        return _reply()
+
+    async def messages(self, request):
+        msgs = self._client(request).get_messages(request.query.get("conv_id", ""), self._int(request, "limit", 50, 1000))
+        return _reply(messages=msgs)
+
+    async def history(self, request):
+        page = await self._client(request).fetch_history_page(
+            self._query(request, "conv_id"), self._int(request, "count", 20, 50),
+            self._int(request, "cursor", 0, 2**63))
+        return _reply(**page)
+
+    async def download(self, request):
+        client = self._client(request)
+        result = await client.download(self._cached(client, self._query(request, "id")))
+        if not result:
+            raise web.HTTPNotFound(reason="nothing to download in that message")
+        data, filename = result
+        return web.Response(body=data, content_type="application/octet-stream",
+                            headers={"Content-Disposition": f'attachment; filename="{os.path.basename(filename)}"'})
+
+    async def send(self, request):
+        client, body = self._client(request), await self._body(request, "conv_id")
+        conv_id = str(body["conv_id"])
+        given = [k for k in ("text", "video_id", "profile", "live", "gif", "music") if body.get(k)]
+        if len(given) != 1:
+            raise BadRequest("send exactly one of: text, video_id, profile, live, gif, music")
+        if given == ["text"]:
+            quoted = self._cached(client, body["reply_to"]) if body.get("reply_to") else None
+            mentions = body.get("mentions")
+            if mentions is not None and not isinstance(mentions, dict):
+                raise BadRequest("mentions must be an object: {name: user id}")
+            sent = await client.send_message(conv_id, str(body["text"]), msg=quoted, mentions=mentions)
+        else:
+            kind = given[0]
+            method = {"video_id": client.send_video, "profile": client.send_profile, "live": client.send_live,
+                      "gif": client.send_gif, "music": client.send_music}[kind]
+            sent = await method(conv_id, str(body[kind]))
+        return self._sent(sent)
+
+    async def upload(self, request):
+        client, conv_id, data = self._client(request), self._query(request, "conv_id"), await request.read()
+        if not data:
+            raise BadRequest("the body must be the file")
+        method = client.send_photo if request.match_info["kind"] == "photo" else client.send_video_file
+        return self._sent(await method(conv_id, data))
+
+    @staticmethod
+    def _sent(sent: tuple[int, str]) -> web.Response:
+        return _reply(server_id=str(sent[0] or ""), client_id=sent[1], confirmed=bool(sent[0]))
+
+    async def react(self, request):
+        client, body = self._client(request), await self._body(request, "id", "emoji")
+        fn = client.remove_reaction if body.get("remove") else client.send_reaction
+        await fn(msg=self._cached(client, body["id"]), emoji=str(body["emoji"]))
+        return _reply()
+
+    async def delete(self, request):
+        client, body = self._client(request), await self._body(request, "id")
+        fn = client.delete_message_everyone if body.get("everyone") else client.delete_message
+        await fn(msg=self._cached(client, body["id"]))
+        return _reply()
+
+    async def user(self, request):
+        user = await self._client(request).get_user(request.match_info["user_id"])
+        if not user:
+            raise web.HTTPNotFound(reason="user not found")
+        return _reply(user=user)
+
+    async def block(self, request):
+        client, body = self._client(request), await self._body(request)
+        fn = client.block_user if body.get("value", True) else client.unblock_user
+        if not await fn(request.match_info["user_id"]):
+            return _reply(502, error="TikTok didn't apply the change")
+        return _reply()
+
+    async def profile(self, request):
+        return _reply(profile=await self._client(request).get_profile(request.match_info["username"]))
+
+    async def item(self, request):
+        item = await self._client(request).get_item(request.match_info["item_id"])
+        if not item:
+            raise web.HTTPNotFound(reason="video not found")
+        return _reply(item=item)
+
+    async def music(self, request):
+        music = await self._client(request).get_music(request.match_info["music_id"])
+        if not music:
+            raise web.HTTPNotFound(reason="sound not found")
+        return _reply(music=music)

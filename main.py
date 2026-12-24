@@ -1,6 +1,8 @@
+import argparse
 import asyncio
-import sys
 import os
+import sys
+from importlib import import_module
 
 _HERE   = os.path.dirname(os.path.abspath(__file__))
 _PARENT = os.path.dirname(_HERE)
@@ -12,174 +14,178 @@ if _PARENT not in sys.path:
 _pkg = __import__(_PKG)
 
 
-def _list_sessions():
-    from importlib import import_module
-    return import_module(f"{_PKG}.qrlogin").list_sessions()
+def _mod(name: str):
+    return import_module(f"{_PKG}.{name}")
 
 
-async def _run_all():
-    from importlib import import_module
-    log     = import_module(f"{_PKG}.log")
-    qrlogin = import_module(f"{_PKG}.qrlogin")
-    LttkClient = _pkg.LttkClient
+log     = _mod("log")
+qrlogin = _mod("qrlogin")
 
-    bots: dict[str, asyncio.Task]      = {}
-    bot_instances: dict[str, LttkClient] = {}
-    _stopped: set[str]                 = set()  
-    loop = asyncio.get_event_loop()
 
-    def _start(username: str):
-        if username in bots and not bots[username].done():
-            return
-        log.info("lttk", f"starting session: {username}")
-        bot = LttkClient(username=username, managed=True)
-        bot_instances[username] = bot
-        bots[username] = asyncio.create_task(bot.run())
+class BotManager:
+    def __init__(self):
+        self.clients: dict = {}
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._stopped: set[str] = set()
+        self.on_event = None
 
-    async def _do_qr():
+    def running(self) -> list[str]:
+        return [n for n, t in self._tasks.items() if not t.done()]
+
+    def status(self) -> list[dict]:
+        names = sorted(set(qrlogin.list_sessions()) | set(self._tasks))
+        return [{"running": n in self.running(), **(
+            self.clients[n].status() if n in self.clients
+            else {"session": n, "user_id": "", "connected": False, "needs_login": False}
+        )} for n in names]
+
+    def start(self, name: str) -> bool:
+        if name in self.running():
+            return True
+        if name not in qrlogin.list_sessions():
+            return False
+        log.info("lttk", f"starting session: {name}")
+        self._stopped.discard(name)
+        client = _pkg.LttkClient(username=name, managed=True)
+        client.add_listener(lambda event, data: self.on_event and self.on_event(name, event, data))
+        self.clients[name] = client
+        self._tasks[name] = asyncio.create_task(client.run())
+        return True
+
+    def stop(self, name: str) -> bool:
+        if name not in self.clients:
+            return False
+        self._stopped.add(name)
+        self._tasks[name].cancel()
+        del self.clients[name]
+        return True
+
+    async def close(self, name: str):
+        client = self.clients.get(name)
+        self.stop(name)
+        if client:
+            await client.close_session()
+        log.ok("lttk", f"session {name} closed")
+
+    async def login(self) -> bool:
         log.info("lttk", "starting QR login...")
         try:
-            await loop.run_in_executor(None, qrlogin.run)
-        except (KeyboardInterrupt, asyncio.CancelledError):
+            name = await asyncio.to_thread(qrlogin.run)
+        except asyncio.CancelledError:
             qrlogin._stop_event.set()
             raise
         except Exception as e:
             log.error("lttk", f"error in QR login: {e}")
-            return
-        for s in _list_sessions():
-            _start(s)
+            return False
+        return bool(name) and self.start(name)
 
-    sessions = _list_sessions()
-    if not sessions:
-        await _do_qr()
-    else:
-        for s in sessions:
-            _start(s)
-
-    async def _close_session(username: str):
-        """Logout, delete credentials, cancel task — marks as intentional."""
-        _stopped.add(username)
-        bot = bot_instances.get(username)
-        if bot:
-            try:
-                await bot.close_session()
-            except Exception as e:
-                log.warn("lttk", f"error closing session {username}: {e}")
-        task = bots.get(username)
-        if task and not task.done():
-            task.cancel()
-        log.ok("lttk", f"session {username} closed")
-
-    async def _console():
-        while True:
-            line = await loop.run_in_executor(None, sys.stdin.readline)
-            cmd = line.strip()
-            cmd_lower = cmd.lower()
-
-            if cmd_lower == "add":
-                await _do_qr()
-
-            elif cmd_lower == "list":
-                if bots:
-                    for name, task in bots.items():
-                        status = "active" if not task.done() else "stopped"
-                        log.info("lttk", f"  {name}: {status}")
-                else:
-                    log.info("lttk", "no active sessions")
-
-            elif cmd_lower == "stop":
-                for task in bots.values():
-                    task.cancel()
-                break
-
-            elif cmd_lower.startswith("close"):
-                parts = cmd.split(None, 1)
-                if len(parts) == 2:
-                    target = parts[1]
-                    if target in bots:
-                        await _close_session(target)
-                    else:
-                        log.warn("lttk", f"session not found: {target}")
-                else:
-                    active = [n for n, t in bots.items() if not t.done()]
-                    if not active:
-                        log.info("lttk", "no active sessions to close")
-                    elif len(active) == 1:
-                        await _close_session(active[0])
-                    else:
-                        log.info("lttk", "choose a session to close:")
-                        for i, name in enumerate(active, 1):
-                            log.info("lttk", f"  {i}. {name}")
-                        choice = await loop.run_in_executor(None, sys.stdin.readline)
-                        choice = choice.strip()
-                        if choice.isdigit():
-                            idx = int(choice) - 1
-                            if 0 <= idx < len(active):
-                                await _close_session(active[idx])
-                            else:
-                                log.warn("lttk", "invalid number")
-                        elif choice in bots:
-                            await _close_session(choice)
-                        else:
-                            log.warn("lttk", "cancelled")
-
-            elif cmd:
-                log.info("lttk", "commands: add | list | stop | close [username]")
-
-    async def _watchdog():
+    async def watchdog(self):
         while True:
             await asyncio.sleep(10)
-            for name, task in list(bots.items()):
-                if task.done() and name not in _stopped:
-                    exc = task.exception() if not task.cancelled() else None
-                    if exc:
-                        log.warn("lttk", f"session {name} ended with error ({exc}), restarting...")
-                    _start(name)
+            for name, task in list(self._tasks.items()):
+                if not task.done() or name in self._stopped:
+                    continue
+                if self.clients[name].needs_login:
+                    log.warn("lttk", f"session {name} needs a new login, type 'add' to scan the QR again")
+                    self.stop(name)
+                    continue
+                exc = task.exception() if not task.cancelled() else None
+                log.warn("lttk", f"session {name} ended ({exc or 'no error'}), restarting...")
+                self.start(name)
 
-    await asyncio.gather(_console(), _watchdog(), *bots.values(), return_exceptions=True)
+
+async def _console(bots: BotManager):
+    while True:
+        line = await asyncio.to_thread(sys.stdin.readline)
+        if not line:
+            await asyncio.Event().wait()
+        cmd, _, arg = line.strip().partition(" ")
+        cmd, arg = cmd.lower(), arg.strip()
+
+        if cmd == "add":
+            await bots.login()
+        elif cmd == "list":
+            for s in bots.status():
+                state = "connected" if s["connected"] else "running" if s["running"] else "stopped"
+                log.info("lttk", f"  {s['session']}: {state}")
+        elif cmd == "stop":
+            return
+        elif cmd == "close":
+            active = bots.running()
+            if not arg and len(active) > 1:
+                log.info("lttk", "choose a session to close:")
+                for i, name in enumerate(active, 1):
+                    log.info("lttk", f"  {i}. {name}")
+                arg = (await asyncio.to_thread(sys.stdin.readline)).strip()
+                if arg.isdigit() and 1 <= int(arg) <= len(active):
+                    arg = active[int(arg) - 1]
+            elif not arg and active:
+                arg = active[0]
+            if arg in active:
+                await bots.close(arg)
+            else:
+                log.warn("lttk", f"session not found: {arg}" if arg else "no active sessions to close")
+        elif cmd:
+            log.info("lttk", "commands: add | list | stop | close [username]")
+
+
+async def _run_all(api_host: str = "", api_port: int = 0):
+    bots = BotManager()
+    server = None
+    if api_port:
+        apiserver = _mod("apiserver")
+        server = apiserver.ApiServer(bots, apiserver.load_token())
+        bots.on_event = server.publish
+        await server.start(api_host, api_port)
+        log.ok("api", f"listening on http://{api_host}:{api_port} (token in RELTTK_API_TOKEN or .api_token)")
+        if api_host not in ("127.0.0.1", "localhost", "::1"):
+            log.warn("api", "reachable from other machines and without HTTPS: anyone with the token controls the account")
+    try:
+        for name in qrlogin.list_sessions():
+            bots.start(name)
+        if not bots.clients:
+            await bots.login()
+        done, pending = await asyncio.wait(
+            [asyncio.create_task(_console(bots)), asyncio.create_task(bots.watchdog())],
+            return_when=asyncio.FIRST_COMPLETED)
+        for t in pending:
+            t.cancel()
+        for t in done:
+            t.result()
+    finally:
+        for name in list(bots.clients):
+            bots.stop(name)
+        if server:
+            await server.stop()
+
+
+def _import_session(source: str, value: str):
+    try:
+        if source == "cookies":
+            with open(value or "cookies.json", encoding="utf-8") as f:
+                cookies, device_id = qrlogin.parse_cookies(f.read())
+        else:
+            cookies, device_id = _mod("browsercookies").get_tiktok_cookies(value or "chrome"), ""
+        qrlogin.save_account(cookies, device_id)
+    except Exception as e:
+        log.error(source, str(e))
+        sys.exit(1)
+    log.ok(source, "imported, restart the bot to apply")
 
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
+    parser = argparse.ArgumentParser(prog="main.py", description="ReLttk, TikTok DM bot")
+    parser.add_argument("source", nargs="?", choices=["cookies", "browser"], help="import a session instead of running")
+    parser.add_argument("value", nargs="?", default="", help="cookie file, or browser name")
+    parser.add_argument("--api", nargs="?", type=int, const=3102, default=0, metavar="PORT",
+                        help="expose the local HTTP/WebSocket API (default port 3102)")
+    parser.add_argument("--api-host", default="127.0.0.1", metavar="HOST")
+    args = parser.parse_args()
 
-    if args and args[0] == "cookies":
-        path = args[1] if len(args) > 1 else "cookies.json"
-        from importlib import import_module
-        import json
-        qrlogin = import_module(f"{_PKG}.qrlogin")
-        log = import_module(f"{_PKG}.log")
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, list):
-                cookies = {c["name"]: c["value"] for c in data if c.get("value")}
-            else:
-                cookies = data
-            if not cookies.get("sessionid"):
-                raise ValueError("sessionid not found in file")
-        except Exception as e:
-            log.error("cookies", str(e))
-            sys.exit(1)
-        qrlogin._write_cookies(cookies)
-        log.ok("cookies", "imported, restart the bot to apply")
-
-    elif args and args[0] == "browser":
-        browser = args[1] if len(args) > 1 else "chrome"
-        from importlib import import_module
-        browsercookies = import_module(f"{_PKG}.browsercookies")
-        qrlogin = import_module(f"{_PKG}.qrlogin")
-        log = import_module(f"{_PKG}.log")
-        try:
-            cookies = browsercookies.get_tiktok_cookies(browser)
-        except Exception as e:
-            log.error("browser", str(e))
-            sys.exit(1)
-        qrlogin._write_cookies(cookies)
-        log.ok("browser", f"cookies from {browser} imported, restart the bot to apply")
-
+    if args.source:
+        _import_session(args.source, args.value)
     else:
         try:
-            asyncio.run(_run_all())
+            asyncio.run(_run_all(args.api_host, args.api))
         except KeyboardInterrupt:
-            from importlib import import_module
-            import_module(f"{_PKG}.qrlogin")._stop_event.set()
+            qrlogin._stop_event.set()
