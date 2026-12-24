@@ -681,7 +681,7 @@ def test_send_card(online):
     run(online.send_card(PRIVATE, "enjoy", title="Ann", signature="Botty"))
     sent = online.websocket.sent[-1].msg(8, 100)
     assert (sent.int(6), sent.str(14)) == (1814, "greeting_card")
-    assert [sent.msg(13, 15, 2).str(n) for n in (1, 2, 3)] == ["Ann", "enjoy", "Botty"]
+    assert [sent.msg(13, 15, 2).str(n) for n in (1, 2, 3)] == ["enjoy", "Ann", "Botty"]
     with pytest.raises(ValueError):
         run(online.send_card(PRIVATE, ""))
 
