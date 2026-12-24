@@ -243,7 +243,7 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `GET /api/messages` | Local cache: `conv_id`, `limit` |
 | `GET /api/messages/history` | `conv_id`, `count`, `cursor` (use `next_cursor` to go back) |
 | `GET /api/messages/download` | `id` |
-| `POST /api/messages/send` | `conv_id` and one of `text`, `video_id`, `profile`, `live` (username), `gif` (address), `music` (id), `card` (text, with `title` and `signature`); `reply_to` and `mentions` (`{name: user id}`) with `text` |
+| `POST /api/messages/send` | `conv_id` and one of `text`, `video_id`, `profile`, `live` (username), `gif` (address), `music` (id), `card` (text, with `title` and `signature`), `poll` (question, with `options`, `multiple` and `hours`; only visual for now, votes don't count); `reply_to` and `mentions` (`{name: user id}`) with `text` |
 | `POST /api/messages/photo` · `/video` | `conv_id` in the query and the file as the body |
 | `POST /api/messages/react` | `id`, `emoji`, `remove` |
 | `POST /api/messages/delete` | `id`, `everyone` |
@@ -291,6 +291,7 @@ await bot.send_gif(conv_id, "https://media.tenor.com/...webp")
 await bot.send_music(conv_id, "7016547803243022337")   # share a sound
 await bot.send_live(conv_id, "username")               # share someone's LIVE
 await bot.send_card(conv_id, "happy birthday!", title="Ann", signature="Botty")   # greeting card
+await bot.send_poll(conv_id, "lunch?", ["pizza", "sushi"], multiple=False, hours=24)   # only visual for now, see below
 await bot.delete_message(msg=msg)                      # delete for me, anyone's message
 await bot.delete_message_everyone(conv_id, server_id)  # unsend the bot's own message, up to 24 h
 
@@ -365,6 +366,9 @@ if result:
 raw = await bot.fetch_history_raw(conv_id, count=20)
 parsed = bot._proto_to_dict(raw)
 ```
+
+> [!NOTE]
+> `send_poll` is only visual for now: the poll shows up in the chat, but votes don't count and opening the results gives an error. Polls made from the phone work normally, and `on_poll_vote` tells when someone votes in them.
 
 </details>
 
