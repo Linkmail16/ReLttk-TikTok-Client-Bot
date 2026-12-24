@@ -227,6 +227,24 @@ def test_missing_and_unreachable_items(bot):
     serve(bot, scenario)
 
 
+def test_avatars(bot):
+    calls = []
+
+    async def download_avatar(conv_id="", *, user_id=""):
+        calls.append((conv_id, user_id))
+        return (b"img", "a.jpg") if conv_id != "8" else None
+    bot.download_avatar = download_avatar
+
+    async def scenario(server, c):
+        r = await c.get("/api/conversations/avatar?conv_id=7", headers=AUTH)
+        assert await r.read() == b"img" and "a.jpg" in r.headers["Content-Disposition"]
+        assert (await c.get("/api/users/200/avatar", headers=AUTH)).status == 200
+        assert (await c.get("/api/conversations/avatar?conv_id=8", headers=AUTH)).status == 404
+        assert (await c.get("/api/conversations/avatar", headers=AUTH)).status == 400
+    serve(bot, scenario)
+    assert calls == [("7", ""), ("", "200"), ("8", "")]
+
+
 def test_polls(bot):
     calls = []
 

@@ -76,6 +76,7 @@ class ApiServer:
             web.get("/api/conversations", self.conversations),
             web.get("/api/conversations/info", self.info),
             web.get("/api/conversations/members", self.members),
+            web.get("/api/conversations/avatar", self.avatar),
             web.get("/api/conversations/join-requests", self.join_requests),
             web.post("/api/conversations/join-requests", self.answer_join),
             web.post("/api/conversations/edit", self.edit),
@@ -98,6 +99,7 @@ class ApiServer:
             web.get("/api/messages/pinned", self.pinned),
             web.post("/api/messages/pin", self.pin),
             web.get("/api/users/{user_id}", self.user),
+            web.get("/api/users/{user_id}/avatar", self.avatar),
             web.post("/api/users/{user_id}/block", self.block),
             web.get("/api/profiles/{username}", self.profile),
             web.get("/api/items/{item_id}", self.item),
@@ -383,7 +385,18 @@ class ApiServer:
         result = await client.download(self._cached(client, self._query(request, "id")))
         if not result:
             raise web.HTTPNotFound(reason="nothing to download in that message")
-        data, filename = result
+        return self._file(*result)
+
+    async def avatar(self, request):
+        client, user_id = self._client(request), request.match_info.get("user_id", "")
+        result = await (client.download_avatar(user_id=user_id) if user_id
+                        else client.download_avatar(self._query(request, "conv_id")))
+        if not result:
+            raise web.HTTPNotFound(reason="there is no photo")
+        return self._file(*result)
+
+    @staticmethod
+    def _file(data: bytes, filename: str) -> web.Response:
         return web.Response(body=data, content_type="application/octet-stream",
                             headers={"Content-Disposition": f'attachment; filename="{os.path.basename(filename)}"'})
 

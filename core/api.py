@@ -81,6 +81,12 @@ def get_user_profiles(user_ids: list[str], cookies: dict | None = None) -> list[
     return out
 
 
+def avatar_of(user: dict) -> str:
+    sizes = user.get("avatars") or {}
+    urls = [url for size in ("avatar_medium", "avatar_small") for url in (sizes.get(size) or {}).get("url_list") or []]
+    return urls[0] if urls else ""
+
+
 def get_profile(username: str, cookies: dict | None = None) -> dict:
     username = username.lstrip("@")
     data = http.signed_get("/api/user/detail/", {"uniqueId": username, "root_referer": ""},
@@ -164,6 +170,7 @@ def get_conversations(cookies: dict | None = None, device_id: str | None = None,
         if user:
             c["name"] = user.get("nick_name") or user.get("unique_id") or c["name"]
             c["username"] = user.get("unique_id", "")
+            c["avatar"] = avatar_of(user)
             c["blocked"] = bool((user.get("block_info") or {}).get("block"))
     return sorted(convs.values(), key=lambda c: (c["pinned"], c["last_time"]), reverse=True)
 
