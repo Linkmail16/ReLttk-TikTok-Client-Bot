@@ -24,6 +24,13 @@ async def on_message(bot, msg):
         await bot.send_message(text="hello!", msg=msg)
 ```
 
+<img src="assets/progress.svg" alt="Usefulness score, 93%: about 75% of TikTok's DM features, plus 18% in extras the app doesn't have" width="100%">
+
+ReLttk does about 75% of what you can do in TikTok's DMs, and the gold part is what it adds on top. It's our own estimate and only counts messaging, not the rest of the app.
+
+- **Extras**: whispers in groups, cards and banners with your own text, knowing when a card is opened, any bubble style even if it expired, reading unsent messages the bot had already received, quoting messages from other chats, building messages by hand and knowing if someone blocked you.
+- **Still missing**: making and answering calls, sending voice notes, sharing stories, silent messages, polls whose votes count, following people, online status, TikTok's own "last active", joining a group by its link, getting that link, changing the group photo and accepting a Streak Pet.
+
 ## Features
 
 | | |
