@@ -4,3 +4,4 @@ qrcode
 pycryptodome
 curl_cffi
 aiohttp
+wasmtime

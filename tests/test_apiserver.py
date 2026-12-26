@@ -227,6 +227,18 @@ def test_missing_and_unreachable_items(bot):
     serve(bot, scenario)
 
 
+def test_download_background(bot):
+    async def download(conv_id):
+        return (b"img", "7.jpg") if conv_id == "7" else None
+    bot.download_background = download
+
+    async def scenario(server, c):
+        r = await c.get("/api/conversations/background?conv_id=7", headers=AUTH)
+        assert await r.read() == b"img" and "7.jpg" in r.headers["Content-Disposition"]
+        assert (await c.get("/api/conversations/background?conv_id=8", headers=AUTH)).status == 404
+    serve(bot, scenario)
+
+
 def test_avatars(bot):
     calls = []
 

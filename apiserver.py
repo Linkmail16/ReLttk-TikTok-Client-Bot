@@ -82,6 +82,7 @@ class ApiServer:
             web.post("/api/conversations/join-requests", self.answer_join),
             web.post("/api/conversations/join-approval", self.join_approval),
             web.post("/api/conversations/edit", self.edit),
+            web.get("/api/conversations/background", self.download_background),
             web.post("/api/conversations/background", self.background),
             web.get("/api/bubbles", self.bubbles),
             web.post("/api/conversations/create", self.create),
@@ -382,6 +383,12 @@ class ApiServer:
             raise BadRequest("the body must be the photo, or use remove=true without a body")
         await client.set_background(conv_id, data or None)
         return _reply()
+
+    async def download_background(self, request):
+        result = await self._client(request).download_background(self._query(request, "conv_id"))
+        if not result:
+            raise web.HTTPNotFound(reason="that chat has no background")
+        return self._file(*result)
 
     async def bubbles(self, request):
         return _reply(bubbles=self._client(request).get_bubbles())

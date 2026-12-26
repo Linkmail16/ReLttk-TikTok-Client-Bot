@@ -150,7 +150,8 @@ def parse_background(field: Message) -> dict | None:
     bg = field.msg(1, 3)
     if not bg.msg(2).str(2):
         return None
-    return {"set_by": str(bg.int(3) or ""), "time": bg.int(4) // 1_000_000}
+    return {"set_by": str(bg.int(3) or ""), "time": bg.int(4) // 1_000_000,
+            "image_url": bg.str(6), "image_key": bg.msg(2).str(10)}
 
 
 def parse_conversation(blob: bytes, inbox: int, own_uid: str = "") -> dict | None:

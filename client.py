@@ -1271,6 +1271,14 @@ class LttkClient:
         data = await self._get_any(urls)
         return data, f"{name}.{media.image_extension(data)}"
 
+    async def download_background(self, conv_id: str) -> tuple[bytes, str] | None:
+        background = (await self.get_conversation(conv_id))["background"]
+        if not background or not background["image_url"]:
+            return None
+        data = await self._run(media.fetch_image, background["image_url"], background["image_key"],
+                               self._own_user_id, self._cookies)
+        return data, f"{re.sub(r'[^A-Za-z0-9._-]', '_', conv_id)}.{media.image_extension(data)}"
+
     async def _user_avatars(self, user_id: str) -> list[str]:
         user = await self.get_user(user_id) or {}
         urls = [api.avatar_of(user)]
