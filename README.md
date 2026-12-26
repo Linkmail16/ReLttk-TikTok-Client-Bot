@@ -36,7 +36,7 @@ ReLttk does about 75% of what you can do in TikTok's DMs, and the gold part is w
 | | |
 |---|---|
 | **Pure API** | Talks to TikTok's internal endpoints directly. No Selenium, Playwright or Puppeteer. |
-| **Local request signing** | `X-Dynosaur` and `X-Gnarly` are computed in pure Python. No external signing service. |
+| **Local request signing** | `X-Dynosaur`, `X-Gnarly` and `X-Bogus` are computed on your computer. No external signing service. |
 | **QR login** | Scan with your phone's camera, or open the link it gives you, and you're in. Handles 2FA / identity checks (SMS, email or password). Re-asks for the QR when the session expires. |
 | **Real-time DMs** | Private chats and groups over WebSocket: messages, reactions, deletions, typing and read receipts as they happen. |
 | **Every message type** | Text, videos, photos, music, stickers, voice notes, calls, stories, live streams, profiles and more. |
@@ -60,6 +60,8 @@ git clone https://github.com/Linkmail16/ReLttk-TikTok-Client-Bot.git
 cd ReLttk-TikTok-Client-Bot
 pip install -r requirements.txt
 ```
+
+It works on Windows, Linux and macOS, with a 64-bit Python.
 
 **2. Run**
 
@@ -180,7 +182,7 @@ await bot.set_background(conv_id, "photo.jpg")    # None removes it
 
 - **Bubbles**: `bot.get_bubbles()` lists the ones the bot knows by name, with their id and whether they have expired. Expired ones can still be used, and so can any other id: `msg["bubble"]` has the one of each received message
 - **Banners**: a small card with a title, a subtitle and, if you want, three pictures: video ids, usernames or addresses of TikTok pictures. It is TikTok's card for sharing a collection, so tapping it opens the one in `collection_id`. Without it, TikTok says the collection isn't available
-- **Backgrounds**: everyone in the chat sees the change and who made it. `conv["background"]` says who set the current one and when, but the picture can't be downloaded
+- **Backgrounds**: everyone in the chat sees the change and who made it. `conv["background"]` says who set the current one and when, and `await bot.download_background(conv_id)` gives you the picture
 
 ### Build your own messages
 
@@ -350,6 +352,7 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `POST /api/conversations/join-requests` | `request_id`, `value` (`false` to deny) |
 | `POST /api/conversations/join-approval` | `conv_id`, `value` |
 | `POST /api/conversations/edit` | `conv_id`, `name`, `description` (groups) |
+| `GET /api/conversations/background` | `conv_id`. The picture |
 | `POST /api/conversations/background` | `conv_id` in the query and the photo as the body, or `remove=true` without a body |
 | `POST /api/conversations/accept` · `/read` | `conv_id` |
 | `POST /api/conversations/pin` · `/mute` · `/typing` | `conv_id`, `value` (default `true`) |
@@ -391,7 +394,7 @@ flowchart LR
     C -. "optional" .-> S["apiserver.py<br/>local HTTP + WebSocket"]
 ```
 
-`client.py` keeps the WebSocket alive, turns each frame into a plain dict (`core/messages.py`) and stores it in the local cache. Messages, reactions and typing go out through the same WebSocket. Everything else is HTTP: `core/im.py` for the messaging endpoints and `core/api.py` for the rest, signed by `core/signer_client.py` with the pure-Python signers in `signers/`.
+`client.py` keeps the WebSocket alive, turns each frame into a plain dict (`core/messages.py`) and stores it in the local cache. Messages, reactions and typing go out through the same WebSocket. Everything else is HTTP: `core/im.py` for the messaging endpoints and `core/api.py` for the rest, signed by `core/signer_client.py` with the compiled module in `signers/`. It is compiled to avoid trouble and keep this repository around for longer.
 
 ## API reference
 
@@ -1356,6 +1359,14 @@ file = await bot.download_avatar(conv_id)
 file = await bot.download_avatar(user_id=user_id)
 ```
 
+#### `download_background`
+
+The background of a chat, or `None` if it has none.
+
+```python
+file = await bot.download_background(conv_id)
+```
+
 </details>
 
 <details>
@@ -1495,7 +1506,7 @@ ReLttk/
 │   ├── http.py           cookies, device and signed requests
 │   ├── pb.py             protobuf reader and writer
 │   └── signer_client.py  request signing
-├── signers/              X-Dynosaur, X-Gnarly, X-Bogus in pure Python
+├── signers/              compiled request signing module
 ├── plugins/              ping, info, react, menu, download, streak
 ├── tests/                offline tests (pytest)
 └── session/              saved sessions (one JSON per account)
@@ -1608,10 +1619,6 @@ Every change, one by one, is in [CHANGELOG.md](CHANGELOG.md).
 This started as a personal project and is still early, so expect rough edges. Bug reports, fixes and new plugins are very welcome: open an issue or a pull request. Run the tests with `python -m pytest tests` (they don't touch TikTok).
 
 If ReLttk is useful to you, a star helps other people find it.
-
-## Credits
-
-Only the `X-Dynosaur` and `X-Gnarly` signers (`signers/xdynosaur.py` and `signers/xgnarly.py`) are based on [tiktok-web-signer](https://github.com/DudeGeorgesTG/tiktok-web-signer) by [DudeGeorgesTG](https://github.com/DudeGeorgesTG).
 
 ## License
 

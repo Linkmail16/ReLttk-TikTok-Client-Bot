@@ -1,3 +1,4 @@
+import hashlib
 import json
 import urllib.parse
 
@@ -14,13 +15,19 @@ def test_signature_matches_web_layout():
     params = [p.split("=", 1) for p in signed.split("&")]
     assert [k for k, _ in params] == ["aid", "q", "X-Dynosaur", "msToken", "X-Bogus", "X-Gnarly"]
     values = {k: urllib.parse.unquote(v) for k, v in params}
-    g = json.loads(mod("signers.xgnarly").unpack(values["X-Gnarly"]))["record"]
-    d = json.loads(mod("signers.xdynosaur").unpack(values["X-Dynosaur"]))["record"]
-    assert g["version"] == d["version"] == "5.3.3" and g["scm_version"] == d["scm_version"] == "1.0.0.422"
-    assert list(g)[0] == "scm_version" and len(g) == 17
-    assert g["num_encrypt_requests"] == int(d["num_total_requests"]) + int(d["num_encrypt_requests"])
-    assert int(d["field_8"]) == g["field_8"] + 37
-    assert d["field_53"] == "www.tiktok.com/search/user" and d["ex_bundle_proof_hash"] == "6bf745a9"
+    assert values["X-Bogus"] == "1" and values["msToken"] == "T=="
+    assert values["X-Dynosaur"][0] == values["X-Gnarly"][0] == "M" and min(len(values["X-Dynosaur"]), len(values["X-Gnarly"])) > 200
+
+
+def test_signatures_match_known_ones():
+    signer = mod("core.signer_client")
+    signer._signer = None
+    known = {"ts": 1766600000, "ua": "UA", "total_reqs": 5, "enc_reqs": 2}
+    assert [hashlib.sha256(s.encode()).hexdigest()[:16] for s in (
+        signer._ask(signer._DYNOSAUR, b"aid=1988", page="www.tiktok.com/", **known),
+        signer._ask(signer._GNARLY, b"aid=1988", "body", **known),
+        signer._ask(signer._SOCKET, bytes(range(16)), rnd=7),
+    )] == ["d38b6e6fbe8e47cf", "08b3f911db8f8e74", "d63910f4e1053c0b"]
 
 
 def test_protobuf_rejects_garbage():
@@ -191,11 +198,11 @@ def test_join_requests_and_votes():
 
 def test_chat_background():
     import base64
-    bg = f_varint(1, 2) + f_bytes(2, f_str(2, "tos/uri") + f_str(10, "ab" * 32)) + f_varint(3, 200) + f_varint(4, 1700000000000000)
+    bg = f_varint(1, 2) + f_bytes(2, f_str(2, "tos/uri") + f_str(10, "ab" * 32)) + f_varint(3, 200) + f_varint(4, 1700000000000000) + f_str(6, "https://bg")
     wrap = lambda b: f_bytes(1, f_bytes(3, b))
     fields = {"fields": [{"field_id": 3, "conv_ext": base64.b64encode(wrap(bg)).decode()}, {"field_id": 4, "conv_ext": "!"}]}
     got = messages.parse_group_sync(body(conv=GROUP, ctype=50001, ext={"s:sync_update_core_biz_ext": json.dumps(fields)}))["background"]
-    assert got == {"set_by": "200", "time": 1700000000}
+    assert got == {"set_by": "200", "time": 1700000000, "image_url": "https://bg", "image_key": "ab" * 32}
     core = f_bytes(21, f_bytes(1, f_varint(1, 3) + f_bytes(2, wrap(bg))))
     assert im.parse_conversation(f_str(1, GROUP) + f_varint(3, 2) + f_bytes(50, core), 1)["background"] == got
     assert im.parse_conversation(f_str(1, GROUP) + f_varint(3, 2), 1)["background"] is None
@@ -337,7 +344,7 @@ def test_photo_decryption():
 
 
 @pytest.mark.parametrize("url,ok", [
-    ("https://p0-dm.tiktok.com/x", True), ("https://evil.com/tiktok.com", False),
+    ("https://p0-dm.tiktok.com/x", True), ("https://p0-dm.tiktokv.com/x", True), ("https://nottiktokv.com/x", False), ("https://evil.com/tiktok.com", False),
     ("https://nottiktok.com/x", False), ("https://tiktok.com.evil.com/", False), ("http://www.tiktok.com/", False),
 ])
 def test_cookies_only_go_to_tiktok(url, ok):

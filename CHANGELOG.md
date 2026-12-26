@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-26, compiled signing
+
+### Added
+- `download_background`: the picture of a chat's background. Also in the API
+
+### Changed
+- The request signers are now one small compiled module, `signers/signer.wasm`, the same file for every system. It needs `wasmtime`, so run `pip install -r requirements.txt` again
+- It needs a 64-bit Python, on Windows, Linux or macOS
+
+### Fixed
+- One of the counters in `X-Gnarly` didn't match what TikTok's website sends
+
 ## 2026-12-24, bubbles, banners and backgrounds
 
 ### Added

@@ -73,7 +73,7 @@ def verify_fp(cookies: dict) -> str:
 def is_tiktok_url(url: str) -> bool:
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname or ""
-    return parts.scheme == "https" and (host == "tiktok.com" or host.endswith(".tiktok.com"))
+    return parts.scheme == "https" and any(host == d or host.endswith("." + d) for d in ("tiktok.com", "tiktokv.com"))
 
 
 def _check_public(url: str):

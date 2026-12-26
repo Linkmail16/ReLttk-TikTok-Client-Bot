@@ -1270,6 +1270,17 @@ def test_download_music(online, monkeypatch):
     assert run(online.download_music("5")) is None
 
 
+def test_download_background(online, monkeypatch):
+    backgrounds = {GROUP: {"image_url": "https://bg", "image_key": "k"}, PRIVATE: None}
+    monkeypatch.setattr(mod("core.media"), "fetch_image", lambda url, key, uid, ck: b"GIF8" if (url, key, uid) == ("https://bg", "k", "100") else b"")
+
+    async def conversation(conv_id):
+        return {"background": backgrounds[conv_id]}
+    online.get_conversation = conversation
+    assert run(online.download_background(GROUP)) == (b"GIF8", f"{GROUP}.gif")
+    assert run(online.download_background(PRIVATE)) is None
+
+
 def test_download_avatar(online, monkeypatch):
     http, asked = mod("core.http"), []
 
