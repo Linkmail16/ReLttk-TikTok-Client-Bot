@@ -5,7 +5,7 @@ import threading
 import time
 import urllib.parse
 
-import wasmtime
+from . import wasm
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -22,12 +22,6 @@ _lock = threading.Lock()
 _signer = None
 
 
-def _load():
-    store = wasmtime.Store()
-    exports = wasmtime.Instance(store, wasmtime.Module.from_file(store.engine, str(_MODULE)), []).exports(store)
-    return store, exports["memory"], exports["room"], exports["run"]
-
-
 def _ask(op: int, text: bytes, body: str = "", ua: str = "", page: str = "",
          total_reqs: int = 0, enc_reqs: int = 0, rnd: int = 0, ts: int = 0) -> str:
     global _signer
@@ -35,13 +29,12 @@ def _ask(op: int, text: bytes, body: str = "", ua: str = "", page: str = "",
     for field in (text, ua.encode(), body.encode(), page.encode()):
         request += struct.pack("<I", len(field)) + field
     with _lock:
-        _signer = _signer or _load()
-        store, memory, room, run = _signer
-        at = room(store, len(request)) & 0xFFFFFFFF
-        memory.write(store, request, at)
-        answer = run(store, at, len(request)) & 0xFFFFFFFFFFFFFFFF
+        _signer = _signer or wasm.Module(_MODULE.read_bytes())
+        at = _signer["room"](len(request))
+        _signer.memory[at:at + len(request)] = request
+        answer = _signer["run"](at, len(request))
         start, size = answer >> 32, answer & 0xFFFFFFFF
-        return bytes(memory.read(store, start, start + size)).decode()
+        return bytes(_signer.memory[start:start + size]).decode()
 
 
 def _next_req_counts() -> tuple[int, int]:

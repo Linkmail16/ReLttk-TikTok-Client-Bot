@@ -61,7 +61,7 @@ cd ReLttk-TikTok-Client-Bot
 pip install -r requirements.txt
 ```
 
-It works on Windows, Linux and macOS, with a 64-bit Python.
+It works on Windows, Linux, macOS and Android, on 32 and 64 bits. On Android use [Termux](https://termux.dev) and run `pkg install python git` first. The last command takes a few minutes there.
 
 **2. Run**
 

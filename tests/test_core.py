@@ -681,3 +681,26 @@ def test_generated_comments_and_banners():
     for raw in (im.banner_body(PRIVATE, 9, "a", "b", ["x", "y", "z"], "1", "c"), im.pet_invite_body(PRIVATE, 9, "c")):
         made = builder.repair(builder._describe(raw), "100", [])
         assert not made["fixes"] and fields(builder.message_body(made, PRIVATE, 9, "c")) == fields(raw)
+
+
+def _wasm(body, params=b"\x7f\x7f", result=b"\x7f"):
+    section = lambda i, data: bytes([i, len(data)]) + data
+    code = b"\x00" + body + b"\x0b"
+    return mod("core.wasm").Module(
+        b"\0asm\1\0\0\0" + section(1, bytes([1, 0x60, len(params)]) + params + bytes([len(result)]) + result)
+        + section(3, b"\1\0") + section(5, b"\1\0\1") + section(7, b"\1\1f\0\0") + section(10, bytes([1, len(code)]) + code))
+
+
+@pytest.mark.parametrize("op,a,b,expected", [
+    (0x6A, 0xFFFFFFFF, 2, 1), (0x6B, 1, 2, 0xFFFFFFFF), (0x6C, 0x10000, 0x10001, 0x10000), (0x6D, 0xFFFFFFF9, 2, 0xFFFFFFFD),
+    (0x6F, 0xFFFFFFF9, 2, 0xFFFFFFFF), (0x6E, 0xFFFFFFF9, 2, 0x7FFFFFFC), (0x74, 1, 33, 2), (0x75, 0x80000000, 31, 0xFFFFFFFF),
+    (0x76, 0x80000000, 31, 1), (0x77, 0x80000001, 1, 3), (0x78, 1, 1, 0x80000000), (0x48, 0xFFFFFFFF, 0, 1), (0x49, 0xFFFFFFFF, 0, 0),
+])
+def test_wasm_arithmetic(op, a, b, expected):
+    assert _wasm(bytes([0x20, 0, 0x20, 1, op]))["f"](a, b) == expected
+
+
+def test_wasm_loops_and_branches():
+    total = bytes([0x02, 0x40, 0x03, 0x40, 0x20, 0, 0x45, 0x0D, 1, 0x20, 1, 0x20, 0, 0x6A, 0x21, 1,
+                   0x20, 0, 0x41, 1, 0x6B, 0x21, 0, 0x0C, 0, 0x0B, 0x0B, 0x20, 1])
+    assert _wasm(total)["f"](10, 0) == 55

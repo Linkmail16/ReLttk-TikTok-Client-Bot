@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import types
 
 import pytest
@@ -1096,6 +1097,7 @@ def test_chats_are_loaded_once_at_the_start(online, monkeypatch):
 
     def inbox(*a, **k):
         loads.append(1)
+        time.sleep(0.05)
         if len(loads) == 1:
             raise OSError("down")
         return [{"conv_id": PRIVATE, "short_id": SHORT, "inbox": 0, "last_index": 1, "badge": 0}]
