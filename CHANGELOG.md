@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-29, LIVEs, feeds and actions
+
+### Added
+- LIVEs: `watch_live`, `stop_live`, `watched_lives` and the `on_live` hook for the chat, plus `get_live`, `get_lives`, `search_lives`, `get_gifts` and `send_live_comment`
+- Feeds: `get_feed`, `get_following_feed`, `get_friends_feed`, `get_explore` and `get_explore_categories`
+- Profiles: `get_followers`, `get_following_of`, `get_stories`, `get_story_users`, `get_artist_music` and `get_profile_stickers`
+- The bot's own account: `get_notifications`, `get_notification_counts`, `get_liked_videos`, `get_saved_videos`, `get_saved_music`, `get_watch_history`, `get_comment_history`, `get_blocked` and `edit_profile`
+- Actions: `follow_user`, `unfollow_user`, `like_video`, `save_video`, `save_music`, `post_comment`, `like_comment` and `delete_comment`
+- `search_stickers`, whose results go straight to `send_sticker`, `search_photos`, `get_suggestions`, `get_replies` and `videos_available`
+- `join_group` with a group link, `set_group_photo` and `restore_streak`
+- All of it also in the API
+
+### Changed
+- `TikTokError` now has `EmptyResponse`, `CaptchaError` and `ApiError`, with TikTok's `code`
+
+### Fixed
+- When TikTok stopped accepting the `msToken`, everything that used it came back empty until the next login. Now the bot asks for a new one and tries again
+- `get_user_videos` failed when TikTok cut the list of a profile. It has a second way to get them
+- `get_profile` reads the profile page if the usual way fails
+- `search_users` finds accounts even when TikTok doesn't answer that search
+- `get_reposts` works with private accounts that let the bot see them
+- Accounts from the United States and Europe were using the servers and the region of Latin America
+- Some 1080p videos could download without sound
+- `leave_group` failed with groups the bot was no longer in. Now it removes the chat that was left behind
+
 ## 2026-12-26, compiled signing
 
 ### Added

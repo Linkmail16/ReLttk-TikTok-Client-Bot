@@ -13,7 +13,7 @@ from .core.http import TikTokError
 
 _TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".api_token")
 _EVENTS = ("status", "message", "sent", "reaction", "delete", "group_event", "poll_vote", "pin", "typing", "read",
-           "streak", "streak_expiring", "call", "card_opened", "log")
+           "streak", "streak_expiring", "call", "card_opened", "live", "log")
 _MAX_UPLOAD = 100 * 2**20
 _CORS = {
     "Access-Control-Allow-Origin":  "*",
@@ -119,6 +119,27 @@ class ApiServer:
             web.get("/api/items/{item_id}/subtitles", self.subtitles),
             web.get("/api/music/{music_id}", self.music),
             web.get("/api/music/{music_id}/download", self.music_file),
+            web.post("/api/music/{music_id}/save", self.save_music),
+            web.get("/api/feed", self.feed),
+            web.get("/api/explore", self.explore),
+            web.get("/api/explore/categories", self.explore_categories),
+            web.get("/api/profiles/{username}/{list:followers|following|music|stickers}", self.profile_list),
+            web.get("/api/profiles/{username}/stories", self.stories),
+            web.post("/api/profiles/{username}/follow", self.follow),
+            web.get("/api/items/{item_id}/comments/{comment_id}/replies", self.replies),
+            web.post("/api/items/{item_id}/{action:like|save}", self.item_action),
+            web.post("/api/items/{item_id}/comments", self.post_comment),
+            web.post("/api/items/{item_id}/comments/{comment_id}/{action:like|delete}", self.comment_action),
+            web.get("/api/search/{kind:users|photos|lives|stickers|suggestions}", self.search),
+            web.get("/api/notifications", self.notifications),
+            web.get("/api/notifications/counts", self.notification_counts),
+            web.get("/api/me/{list:liked|saved|music|history|comments|blocked}", self.own_list),
+            web.post("/api/me/edit", self.edit_profile),
+            web.post("/api/conversations/join", self.join),
+            web.post("/api/conversations/restore-streak", self.restore_streak),
+            web.get("/api/lives", self.lives),
+            web.get("/api/lives/{username}", self.live),
+            web.post("/api/lives/{username}/{action:watch|stop|comment}", self.live_action),
         ])
         return app
 
@@ -607,3 +628,121 @@ class ApiServer:
         if not (music.get("musicInfo") or {}).get("music"):
             raise web.HTTPNotFound(reason="sound not found")
         return _reply(music=music)
+
+    async def feed(self, request):
+        client, kind, count = self._client(request), request.query.get("type", "foryou"), self._int(request, "count", 12, 100)
+        getters = {"foryou": client.get_feed, "following": client.get_following_feed, "friends": client.get_friends_feed}
+        if kind not in getters:
+            raise BadRequest(f"type must be one of: {', '.join(getters)}")
+        return _reply(videos=await getters[kind](count))
+
+    async def explore(self, request):
+        return _reply(videos=await self._client(request).get_explore(
+            self._int(request, "category", 120, 10**6), self._int(request, "count", 8, 100)))
+
+    async def explore_categories(self, request):
+        return _reply(categories=await self._client(request).get_explore_categories())
+
+    async def profile_list(self, request):
+        client, name = self._client(request), request.match_info["list"]
+        getter = {"followers": client.get_followers, "following": client.get_following_of,
+                  "music": client.get_artist_music, "stickers": client.get_profile_stickers}[name]
+        found = await getter(request.match_info["username"], self._int(request, "count", 30, 200))
+        return _reply(**{name if name in ("music", "stickers") else "users": found})
+
+    async def stories(self, request):
+        return _reply(videos=await self._client(request).get_stories(request.match_info["username"]))
+
+    async def follow(self, request):
+        client, body = self._client(request), await self._body(request)
+        fn = client.follow_user if self._flag(body, "value", True) else client.unfollow_user
+        return _reply(relation=await fn(request.match_info["username"]))
+
+    async def replies(self, request):
+        return _reply(comments=await self._client(request).get_replies(
+            request.match_info["item_id"], request.match_info["comment_id"], self._int(request, "count", 20, 200)))
+
+    async def item_action(self, request):
+        client, body = self._client(request), await self._body(request)
+        fn = {"like": client.like_video, "save": client.save_video}[request.match_info["action"]]
+        await fn(request.match_info["item_id"], self._flag(body, "value", True))
+        return _reply()
+
+    async def post_comment(self, request):
+        client, body = self._client(request), await self._body(request, "text")
+        return _reply(comment=await client.post_comment(
+            request.match_info["item_id"], str(body["text"]), str(body.get("reply_to") or "")))
+
+    async def comment_action(self, request):
+        client, body, ids = self._client(request), await self._body(request), request.match_info
+        if ids["action"] == "like":
+            await client.like_comment(ids["item_id"], ids["comment_id"], self._flag(body, "value", True))
+        else:
+            await client.delete_comment(ids["item_id"], ids["comment_id"])
+        return _reply()
+
+    async def save_music(self, request):
+        client, body = self._client(request), await self._body(request)
+        await client.save_music(request.match_info["music_id"], self._flag(body, "value", True))
+        return _reply()
+
+    async def search(self, request):
+        client, kind = self._client(request), request.match_info["kind"]
+        if kind == "stickers":
+            return _reply(stickers=await client.search_stickers(request.query.get("q", "")))
+        keyword = self._query(request, "q")
+        if kind == "users":
+            return _reply(users=await client.search_users(keyword, self._int(request, "offset", 0, 10**6)))
+        if kind == "suggestions":
+            return _reply(suggestions=await client.get_suggestions(keyword))
+        count = self._int(request, "count", 12, 200)
+        if kind == "lives":
+            return _reply(lives=await client.search_lives(keyword, count))
+        return _reply(videos=await client.search_photos(keyword, count))
+
+    async def notifications(self, request):
+        return _reply(notifications=await self._client(request).get_notifications(
+            request.query.get("type", "all"), self._int(request, "count", 20, 200), request.query.get("mark_read") in ("1", "true")))
+
+    async def notification_counts(self, request):
+        return _reply(counts=await self._client(request).get_notification_counts())
+
+    async def own_list(self, request):
+        client, name = self._client(request), request.match_info["list"]
+        getter, field = {"liked": (client.get_liked_videos, "videos"), "saved": (client.get_saved_videos, "videos"),
+                         "music": (client.get_saved_music, "music"), "history": (client.get_watch_history, "videos"),
+                         "comments": (client.get_comment_history, "comments"), "blocked": (client.get_blocked, "users")}[name]
+        return _reply(**{field: await getter(self._int(request, "count", 20, 200))})
+
+    async def edit_profile(self, request):
+        client, body = self._client(request), await self._body(request)
+        await client.edit_profile(**{k: str(body[k]) for k in ("nickname", "bio") if body.get(k) is not None})
+        return _reply()
+
+    async def join(self, request):
+        client, body = self._client(request), await self._body(request, "invite")
+        return _reply(joined=await client.join_group(str(body["invite"])))
+
+    async def restore_streak(self, request):
+        client, body = self._client(request), await self._body(request, "conv_id")
+        await client.restore_streak(str(body["conv_id"]))
+        return _reply()
+
+    async def lives(self, request):
+        client = self._client(request)
+        return _reply(lives=await client.get_lives(self._int(request, "count", 12, 100)), watching=client.watched_lives())
+
+    async def live(self, request):
+        return _reply(live=await self._client(request).get_live(request.match_info["username"]))
+
+    async def live_action(self, request):
+        client, username, action = self._client(request), request.match_info["username"], request.match_info["action"]
+        if action == "stop":
+            return _reply(stopped=client.stop_live(username))
+        if action == "comment":
+            body = await self._body(request, "text")
+            return _reply(id=await client.send_live_comment(username, str(body["text"])))
+        room = await client.watch_live(username)
+        if not room:
+            raise web.HTTPNotFound(reason=f"{username} is not live")
+        return _reply(live=room)

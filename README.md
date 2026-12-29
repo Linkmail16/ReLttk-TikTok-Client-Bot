@@ -29,7 +29,7 @@ async def on_message(bot, msg):
 ReLttk does about 75% of what you can do in TikTok's DMs, and the gold part is what it adds on top. It's our own estimate and only counts messaging, not the rest of the app.
 
 - **Extras**: whispers in groups, cards and banners with your own text, knowing when a card is opened, any bubble style even if it expired, reading unsent messages the bot had already received, quoting messages from other chats, building messages by hand and knowing if someone blocked you.
-- **Still missing**: making and answering calls, sending voice notes, sharing stories, silent messages, polls whose votes count, following people, online status, TikTok's own "last active", joining a group by its link, getting that link, changing the group photo and accepting a Streak Pet.
+- **Still missing**: making and answering calls, sending voice notes, sharing stories, silent messages, polls whose votes count, online status, TikTok's own "last active", getting the link of a group and accepting a Streak Pet.
 
 ## Features
 
@@ -48,6 +48,9 @@ ReLttk does about 75% of what you can do in TikTok's DMs, and the gold part is w
 | **Streaks** | Days, whether today is done and the time left to keep each one, with a warning before it is lost. |
 | **Plugins with hot reload** | Edit a plugin and it reloads instantly. Hooks for messages, calls, reactions, deletions and startup. |
 | **History and cache** | Paginated conversation history plus a local SQLite cache of recent messages. |
+| **LIVEs** | Follow the chat of a LIVE as it happens: comments, gifts, likes and follows. Write in it too. |
+| **Feeds and profiles** | For You, Following, Explore, stories, followers, notifications and search for videos, photos, users, sounds, stickers and LIVEs. |
+| **Actions** | Follow, like, save and comment. |
 | **Downloads** | Save stickers, TikTok videos, photo posts and the photos and videos people send. |
 | **Local API** | Optional HTTP + WebSocket API to connect dashboards and other programs. |
 
@@ -137,6 +140,7 @@ async def on_message(bot, msg):
 | `on_typing(bot, event)` | Someone starts or stops typing (`conv_id`, `sender_id`, `typing`, and `users` with everyone typing) |
 | `on_read(bot, event)` | Someone reads the chat (`conv_id`, `sender_id`, `index`) |
 | `on_call(bot, msg)` | A call ends, whether someone called the bot or its account called them (`msg["own"]`). See [below](#calls) |
+| `on_live(bot, event)` | Something happens in a LIVE the bot is watching. See [below](#lives) |
 | `on_card_opened(bot, event)` | Someone opens a [card](#cards) of the bot (`conv_id`, `server_id`, `message`, and `sender_id` if it is known) |
 | `on_streak(bot, streak)` | A streak grows, is about to end or is lost |
 | `on_streak_expiring(bot, streak)` | A streak nobody kept today has 3 h left, and again in the last hour |
@@ -268,6 +272,35 @@ async def on_call(bot, msg):
 
 `msg` is the same as in `on_message`, with `call_status` and `call_duration`. TikTok only tells the web client when the call is over, so the bot can't know that it is ringing or answer it. Incoming calls also reach `on_message`, with `msg["kind"] == "call"`.
 
+### LIVEs
+
+`watch_live` follows the chat of a LIVE and `on_live` gets what happens in it:
+
+```python
+# plugins/live.py
+async def on_start(bot):
+    await bot.watch_live("username")
+
+
+async def on_live(bot, event):
+    if event["kind"] == "comment":
+        print(event["user"]["username"], event["text"])
+    elif event["kind"] == "gift" and event["done"]:
+        print(event["user"]["username"], "sent", event["count"], event["gift"])
+```
+
+| `kind` | What it brings |
+|---|---|
+| `comment` · `system` | `text` |
+| `gift` | `gift`, `gift_id`, `coins`, `count`, `combo` and `done`. A combo sends one event per tap, and `done` is true in the last one |
+| `like` | `count` |
+| `emote` | `image` |
+| `join` · `follow` · `share` | |
+| `viewers` | `count` |
+| `ended` | The LIVE is over |
+
+All of them have `username`, `room_id`, `viewers`, `likes`, `time` and `user`, which is `None` when nobody did it. If the connection drops, the bot goes back in on its own.
+
 ### What happens on reload
 
 When you save a plugin, ReLttk loads it as a new module within about a second. Nothing gets cancelled:
@@ -322,7 +355,7 @@ const ws = new WebSocket(`ws://127.0.0.1:3102/api/events?token=${token}&events=m
 ws.onmessage = (e) => console.log(JSON.parse(e.data));
 ```
 
-Events: `status`, `message`, `sent`, `reaction`, `delete`, `group_event`, `poll_vote`, `pin`, `typing`, `read`, `streak`, `streak_expiring`, `call`, `card_opened`, `log`. Leave `events` out to get all of them.
+Events: `status`, `message`, `sent`, `reaction`, `delete`, `group_event`, `poll_vote`, `pin`, `typing`, `read`, `streak`, `streak_expiring`, `call`, `card_opened`, `live`, `log`. Leave `events` out to get all of them.
 
 <details>
 <summary><b>Endpoints</b></summary>
@@ -376,8 +409,29 @@ With more than one account running, add `?session=<username>` (or the `X-Session
 | `GET /api/items/{id}/subtitles` | `language` |
 | `POST /api/translate` | `text`, `to` |
 | `GET /api/music/{id}/download` | |
+| `POST /api/music/{id}/save` | `value` (`false` to undo) |
+| `GET /api/feed` | `type`: `foryou`, `following`, `friends`; `count` |
+| `GET /api/explore` · `/categories` | `category`, `count` |
+| `GET /api/profiles/{username}/followers` · `/following` · `/music` · `/stickers` | `count` |
+| `GET /api/profiles/{username}/stories` | |
+| `POST /api/profiles/{username}/follow` | `value` (`false` to unfollow) |
+| `GET /api/items/{id}/comments/{comment_id}/replies` | `count` |
+| `POST /api/items/{id}/like` · `/save` | `value` (`false` to undo) |
+| `POST /api/items/{id}/comments` | `text`, `reply_to` (id of a comment) |
+| `POST /api/items/{id}/comments/{comment_id}/like` · `/delete` | `value` for the like |
+| `GET /api/search/users` · `/photos` · `/lives` · `/suggestions` · `/stickers` | `q` (optional for stickers), `count`, `offset` for users |
+| `GET /api/notifications` · `/counts` | `type`: `all`, `likes`, `comments`, `mentions`, `followers`, `system`; `count`, `mark_read` |
+| `GET /api/me/liked` · `/saved` · `/music` · `/history` · `/comments` · `/blocked` | `count` |
+| `POST /api/me/edit` | `nickname`, `bio` |
+| `POST /api/conversations/join` | `invite` (group link) |
+| `POST /api/conversations/restore-streak` | `conv_id` |
+| `GET /api/lives` · `/api/lives/{username}` | `count`. `live` is `null` if they aren't live |
+| `POST /api/lives/{username}/watch` · `/stop` · `/comment` | `text` for the comment. What happens arrives as `live` events |
 
 </details>
+
+> [!NOTE]
+> Following, liking and commenting are public. TikTok limits accounts that do it too fast, so keep it to what a person would do.
 
 > [!WARNING]
 > The token gives full control of the account. The API only listens on your own machine; if you change that with `--api-host`, put it behind HTTPS.
@@ -394,7 +448,7 @@ flowchart LR
     C -. "optional" .-> S["apiserver.py<br/>local HTTP + WebSocket"]
 ```
 
-`client.py` keeps the WebSocket alive, turns each frame into a plain dict (`core/messages.py`) and stores it in the local cache. Messages, reactions and typing go out through the same WebSocket. Everything else is HTTP: `core/im.py` for the messaging endpoints and `core/api.py` for the rest, signed by `core/signer_client.py` with the compiled module in `signers/`. It is compiled to avoid trouble and keep this repository around for longer.
+`client.py` keeps the WebSocket alive, turns each frame into a plain dict (`core/messages.py`) and stores it in the local cache. Messages, reactions and typing go out through the same WebSocket. Everything else is HTTP: `core/im.py` for the messaging endpoints and `core/api.py`, `core/social.py` and `core/live.py` for the rest, signed by `core/signer_client.py` with the compiled module in `signers/`. It is compiled to avoid trouble and keep this repository around for longer.
 
 ## API reference
 
@@ -467,6 +521,24 @@ if msg["kind"] == "sticker":
 saved = msg["sticker_card"]
 if saved:
     await bot.send_sticker(conv_id, saved)
+```
+
+#### `search_stickers`
+
+Search for stickers, or get the popular ones without a word. `send_sticker` takes them as they are.
+
+```python
+found = await bot.search_stickers("cat")
+if found:
+    await bot.send_sticker(conv_id, found[0])
+```
+
+#### `get_profile_stickers`
+
+The stickers someone has made from their videos.
+
+```python
+stickers = await bot.get_profile_stickers("username")
 ```
 
 #### `send_video`
@@ -820,6 +892,73 @@ if await bot.blocked_me(user_id):
     print("they blocked the bot")
 ```
 
+#### `get_followers`
+
+The followers of a profile, with their numbers in `stats`. If their list is private it raises `TikTokError` or comes empty.
+
+```python
+for user in await bot.get_followers("tiktok", count=50):
+    print(user["uniqueId"], user["stats"]["followerCount"])
+```
+
+#### `get_following_of`
+
+Who a profile follows.
+
+```python
+users = await bot.get_following_of("tiktok", count=50)
+```
+
+#### `follow_user`
+
+Follow someone. Returns `following`, `friends`, or `requested` if the account is private.
+
+```python
+print(await bot.follow_user("username"))
+```
+
+#### `unfollow_user`
+
+Stop following them.
+
+```python
+await bot.unfollow_user("username")
+```
+
+#### `get_blocked`
+
+Who the bot's account has blocked.
+
+```python
+print([u["uniqueId"] for u in await bot.get_blocked()])
+```
+
+#### `get_notifications`
+
+The account's notifications. `kind` can be `all`, `likes`, `comments`, `mentions`, `followers` or `system`. Each one has `kind`, `user`, `text`, `time`, `read`, `people`, `video_id` and `comment_id`. They stay unread unless you use `mark_read=True`.
+
+```python
+for n in await bot.get_notifications("mentions"):
+    print(n["user"]["username"], n["text"], n["video_id"])
+```
+
+#### `get_notification_counts`
+
+How many unread notifications there are of each kind.
+
+```python
+counts = await bot.get_notification_counts()
+print(counts["comments"], counts["followers"])
+```
+
+#### `edit_profile`
+
+Change the name, the bio or the photo (a JPG) of the bot's account.
+
+```python
+await bot.edit_profile(bio="I answer DMs")
+```
+
 </details>
 
 <details>
@@ -928,6 +1067,272 @@ Whether a LIVE is still on.
 ```python
 if msg["kind"] == "live" and not await bot.is_live(msg["live_room_id"]):
     await bot.send_message(text="that LIVE is over", msg=msg)
+```
+
+#### `get_feed`
+
+Videos from the For You page.
+
+```python
+for video in await bot.get_feed(count=10):
+    print(video["author"]["uniqueId"], video["desc"])
+```
+
+#### `get_following_feed`
+
+The latest from the accounts the bot follows. `get_friends_feed` does the same with friends.
+
+```python
+videos = await bot.get_following_feed(count=10)
+```
+
+#### `get_friends_feed`
+
+The latest from the bot's friends.
+
+```python
+videos = await bot.get_friends_feed(count=10)
+```
+
+#### `get_explore`
+
+Videos from Explore. 120 is everything, and `get_explore_categories` gives the rest.
+
+```python
+videos = await bot.get_explore(104, count=8)
+```
+
+#### `get_explore_categories`
+
+The categories of Explore, with their `id` and `name`.
+
+```python
+for category in await bot.get_explore_categories():
+    print(category["id"], category["name"])
+```
+
+#### `get_stories`
+
+The stories someone has up right now.
+
+```python
+for story in await bot.get_stories("username"):
+    data, name = await bot.download_item(story["id"])
+```
+
+#### `get_story_users`
+
+Which of the accounts the bot follows have a story.
+
+```python
+print([u["uniqueId"] for u in await bot.get_story_users()])
+```
+
+#### `get_liked_videos`
+
+What the bot's account has liked. `get_saved_videos` gives its favorites.
+
+```python
+liked = await bot.get_liked_videos(count=20)
+```
+
+#### `get_saved_videos`
+
+The favorites of the bot's account.
+
+```python
+saved = await bot.get_saved_videos(count=20)
+```
+
+#### `get_watch_history`
+
+The videos the account has watched, newest first. `watched_at` is when, and `keyword` filters them.
+
+```python
+for video in await bot.get_watch_history(count=30, keyword="cats"):
+    print(video["id"], video["watched_at"])
+```
+
+#### `get_comment_history`
+
+The comments the bot's account has written: `id`, `video_id`, `text` and `time`.
+
+```python
+mine = await bot.get_comment_history(count=30)
+```
+
+#### `videos_available`
+
+Which videos are still up.
+
+```python
+print(await bot.videos_available(["7123456789", "7987654321"]))
+```
+
+#### `search_photos`
+
+Search for photo posts.
+
+```python
+posts = await bot.search_photos("wallpapers", count=10)
+```
+
+#### `get_suggestions`
+
+What TikTok suggests while you type in the search box. `account` says whether it is a username.
+
+```python
+words = [s["text"] for s in await bot.get_suggestions("cat")]
+```
+
+#### `get_replies`
+
+The replies to a comment, with the same fields as `get_comments`.
+
+```python
+comments = await bot.get_comments("7123456789")
+replies = await bot.get_replies("7123456789", comments[0]["id"])
+```
+
+#### `post_comment`
+
+Comment on a video. `reply_to` is the id of a comment to answer it.
+
+```python
+comment = await bot.post_comment("7123456789", "nice one")
+print(comment["id"])
+```
+
+#### `like_comment`
+
+Like a comment, or take it back with `liked=False`.
+
+```python
+await bot.like_comment("7123456789", comment["id"])
+```
+
+#### `delete_comment`
+
+Delete one of the bot's comments.
+
+```python
+await bot.delete_comment("7123456789", comment["id"])
+```
+
+#### `like_video`
+
+Like a video, or take it back with `liked=False`.
+
+```python
+await bot.like_video("7123456789")
+```
+
+#### `save_video`
+
+Add a video to the favorites, or take it out with `saved=False`.
+
+```python
+await bot.save_video("7123456789")
+```
+
+#### `get_artist_music`
+
+The songs of an artist: `id`, `title`, `author`, `duration`, `cover`, `url` and `videos`.
+
+```python
+songs = await bot.get_artist_music("badbunny", count=10)
+await bot.send_music(conv_id, songs[0]["id"])
+```
+
+#### `get_saved_music`
+
+The sounds the bot's account has saved.
+
+```python
+songs = await bot.get_saved_music()
+```
+
+#### `save_music`
+
+Save a sound, or take it out with `saved=False`.
+
+```python
+await bot.save_music("7016547803243022337")
+```
+
+</details>
+
+<details>
+<summary><b>LIVEs</b></summary>
+
+<br>
+
+#### `get_live`
+
+The LIVE of a user, `None` if they aren't live: `room_id`, `title`, `viewers`, `owner`, `cover` and `streams`, with the address of the video in each quality.
+
+```python
+room = await bot.get_live("username")
+if room:
+    print(room["title"], room["viewers"], room["streams"])
+```
+
+#### `get_lives`
+
+LIVEs TikTok recommends.
+
+```python
+for room in await bot.get_lives(count=10):
+    print(room["owner"]["username"], room["viewers"])
+```
+
+#### `search_lives`
+
+Search for LIVEs.
+
+```python
+rooms = await bot.search_lives("minecraft")
+```
+
+#### `watch_live`
+
+Follow the chat of a LIVE. Everything that happens goes to `on_live`, see [LIVEs](#lives). `None` if they aren't live.
+
+```python
+await bot.watch_live("username")
+```
+
+#### `stop_live`
+
+Stop following it. `False` if it wasn't being watched.
+
+```python
+bot.stop_live("username")
+```
+
+#### `watched_lives`
+
+The usernames of the LIVEs being watched.
+
+```python
+print(bot.watched_lives())
+```
+
+#### `send_live_comment`
+
+Write in the chat of a LIVE.
+
+```python
+await bot.send_live_comment("username", "hello")
+```
+
+#### `get_gifts`
+
+The gifts of a LIVE, with their price in coins.
+
+```python
+gifts = await bot.get_gifts(room["room_id"])
+print(max(gifts, key=lambda g: g["coins"])["name"])
 ```
 
 </details>
@@ -1213,6 +1618,22 @@ Close a group for everyone. It can't be undone.
 await bot.dissolve_group(conv_id)
 ```
 
+#### `set_group_photo`
+
+Change the photo of a group. It has to be a JPG, better if it is square.
+
+```python
+await bot.set_group_photo(conv_id, "photo.jpg")
+```
+
+#### `join_group`
+
+Join a group with its link. `False` means someone still has to approve it.
+
+```python
+inside = await bot.join_group("https://vt.tiktok.com/ABC123/")
+```
+
 </details>
 
 <details>
@@ -1238,6 +1659,14 @@ await bot.get_streaks()
 streak = bot.get_streak(conv_id)
 if streak:
     print(streak["days"], "days")
+```
+
+#### `restore_streak`
+
+Bring back a streak that was just lost. TikTok only gives a few of these a month, and says no with a `TikTokError`.
+
+```python
+await bot.restore_streak(conv_id)
 ```
 
 </details>
@@ -1493,12 +1922,15 @@ ReLttk/
 ├── main.py               entry point, accounts and console commands
 ├── console.py            what is typed in the terminal
 ├── client.py             WebSocket client, dispatch, cache, bot methods
+├── social.py             bot methods for feeds, profiles, actions and LIVEs
 ├── apiserver.py          optional local HTTP + WebSocket API
 ├── qrlogin.py            QR login with 2FA, saved sessions
 ├── browsercookies.py     cookie import from local browsers
 ├── config.py
 ├── core/
 │   ├── api.py            TikTok web endpoints (users, videos, search…)
+│   ├── social.py         feeds, profiles, notifications, actions and stickers
+│   ├── live.py           LIVEs and their chat
 │   ├── im.py             messaging: frames, inbox, history, settings
 │   ├── messages.py       protobuf messages to plain dicts
 │   ├── media.py          photo decryption and video addresses
@@ -1524,6 +1956,21 @@ Each account gets its own file in `session/` and they all run at the same time. 
 ## Changelog
 
 <img src="assets/whats-new.svg" alt="What's new: groups, media, streaks and a local API" width="100%">
+
+### 2026-12-29
+
+More of TikTok beyond the chats, and fewer empty answers.
+
+| | |
+|---|---|
+| **LIVEs** | Follow the chat of a LIVE with `watch_live` and `on_live`, write in it, and get its streams and gifts. |
+| **Feeds and profiles** | For You, Following, Friends, Explore, stories, followers, notifications, watch history and more searches. |
+| **Actions** | Follow, like, save, comment, edit the profile, join groups by link and restore streaks. |
+| **Stickers** | Search for any sticker and send it. |
+| **Empty answers** | The bot gets a new token by itself, and has a second way for profiles, videos and user search. |
+| **Regions** | Accounts from the United States and Europe use their own servers. |
+
+The whole list is in [CHANGELOG.md](CHANGELOG.md).
 
 ### 2026-12-24
 
