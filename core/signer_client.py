@@ -68,6 +68,15 @@ def sign_query(params: str, body: str = "", ua: str = "", ms_token: str = "",
     return f"{signed}&X-Gnarly={urllib.parse.quote(gnarly, safe='')}"
 
 
+def sign_webcast(url: str, params: str, ms_token: str = "", body: str = "") -> str:
+    total, enc = _next_req_counts()
+    dyno = _ask(_DYNOSAUR, params.encode(), body, UA, "www.tiktok.com/", total, enc)
+    signed = (f"{url}?{params}&msToken={urllib.parse.quote(ms_token, safe='=')}"
+              f"&X-Dynosaur={urllib.parse.quote(dyno, safe='')}&X-Bogus=1")
+    gnarly = _ask(_GNARLY, signed.encode(), body, UA, "", total, enc)
+    return f"{signed}&X-Gnarly={urllib.parse.quote(gnarly, safe='')}"
+
+
 def sign_gnarly(query_string: str, body: str = "", ua: str = "") -> str:
     total, enc = _next_req_counts()
     return _ask(_GNARLY, query_string.encode(), body, ua or UA, "", total, enc)

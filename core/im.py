@@ -13,7 +13,6 @@ from .bubbles import bubble_id
 from .pb import Message, f_bytes, f_double, f_kv, f_str, f_varint, parse
 from .signer_client import UA, sign_ws
 
-IM_API = "https://im-api-sg.tiktok.com"
 _SDK_VERSION, _SDK_BUILD = "1.8.5", "feffaa1:master"
 
 INBOX_PRIVATE, INBOX_GROUPS, INBOX_REQUESTS = 0, 1, 3
@@ -41,7 +40,7 @@ def _context(cookies: dict) -> list[tuple[str, str]]:
     return [
         ("aid", "1988"), ("app_name", "tiktok_web"), ("channel", "web"),
         ("device_platform", "web_pc"), ("device_id", http.device_id_for(cookies)),
-        ("region", "CO"), ("priority_region", "CO"), ("os", "windows"),
+        ("region", http.region_of(cookies)), ("priority_region", http.region_of(cookies)), ("os", "windows"),
         ("referer", "https://www.tiktok.com/messages"), ("root_referer", ""),
         ("cookie_enabled", "true"), ("screen_width", "1920"), ("screen_height", "1080"),
         ("browser_language", "es-419"), ("browser_platform", "Win32"),
@@ -87,7 +86,7 @@ def ws_frame(cmd: int, inbox: int, inner: bytes, cookies: dict,
 def ws_url(cookies: dict) -> str:
     did = http.device_id_for(cookies)
     key = hashlib.md5(f"9e1bd35ec9db7b8d846de66ed140b1ad9{did}f8a69f1719916z".encode()).hexdigest()
-    return (f"wss://im-ws-sg.tiktok.com/ws/v2?aid=1459&fpid=9&access_key={key}"
+    return (f"{http.servers(cookies)['im_ws']}?aid=1459&fpid=9&access_key={key}"
             f"&device_platform=web&device_id={did}")
 
 
@@ -112,7 +111,7 @@ def lz4_block(data: bytes) -> bytes:
 
 
 def im_post_raw(path: str, cmd: int, inner: bytes, cookies: dict, inbox: int = 0) -> bytes:
-    status, _, body = http.request("POST", IM_API + path, {
+    status, _, body = http.request("POST", http.servers(cookies)["im_api"] + path, {
         "Content-Type":   "application/x-protobuf",
         "Accept":         "application/x-protobuf",
         "Origin":         "https://www.tiktok.com",
@@ -528,12 +527,15 @@ def mark_read_body(conv_id: str, short_id: int, index: int, badge: int) -> bytes
     return _target(conv_id, short_id) + f_varint(4, index) + f_varint(11, badge)
 
 
-def group_info_body(conv_id: str, short_id: int, name: str | None = None, description: str | None = None) -> bytes:
+def group_info_body(conv_id: str, short_id: int, name: str | None = None, description: str | None = None,
+                    photo: str = "") -> bytes:
     body = _target(conv_id, short_id)
     if name is not None:
         body += f_str(4, name) + f_varint(8, 1)
     if description is not None:
         body += f_str(5, description) + f_varint(9, 1)
+    if photo:
+        body += f_str(6, photo) + f_varint(10, 1)
     return body
 
 

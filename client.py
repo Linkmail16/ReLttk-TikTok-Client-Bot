@@ -21,6 +21,7 @@ from . import config, console
 from . import log as _log
 from .core import api, bubbles, builder, http, im, media, messages, upload
 from .core.signer_client import UA
+from .social import Social
 
 _WS_HEADERS_KW = "additional_headers" if tuple(int(x) for x in websockets.__version__.split(".")[:2]) >= (14, 0) else "extra_headers"
 _USER_CACHE_TTL = 60
@@ -39,7 +40,7 @@ class SendError(RuntimeError):
     pass
 
 
-class LttkClient:
+class LttkClient(Social):
     def __init__(self, username: str | None = None, managed: bool = False):
         self._managed = managed
         self._active_session = username
@@ -82,6 +83,7 @@ class LttkClient:
         self._streak_alerts: set[tuple] = set()
         self._listeners: list = []
         self._waiting: list[tuple] = []
+        self._lives: dict[str, tuple[str, asyncio.Task]] = {}
         self._tasks: set[asyncio.Task] = set()
         self._init_msg_db()
 
@@ -566,7 +568,22 @@ class LttkClient:
 
     async def leave_group(self, conv_id: str):
         conv = await self._group_conv(conv_id)
-        await self._ws_request(im.CMD_GROUP_LEAVE, conv, im._target(conv_id, conv["short_id"]))
+        try:
+            await self._ws_request(im.CMD_GROUP_LEAVE, conv, im._target(conv_id, conv["short_id"]))
+        except im.ImError:
+            if not await self._already_out(conv_id, conv):
+                raise
+            await self.delete_conversation(conv_id)
+
+    async def _already_out(self, conv_id: str, conv: dict) -> bool:
+        try:
+            group = await self._run(im.fetch_conversation, conv_id, conv["short_id"], self._own_user_id, self._cookies, conv["inbox"])
+        except (http.TikTokError, OSError):
+            return False
+        if not group:
+            return True
+        uids = [m["uid"] for m in group["members"]]
+        return bool(uids) and len(uids) >= group["member_count"] and self._own_user_id not in uids
 
     async def answer_join_request(self, request_id: str, approve: bool = True):
         r = await self._ws_request(im.CMD_JOIN_ANSWER, {"inbox": im.INBOX_GROUPS}, im.join_answer_body(request_id, approve))
@@ -1833,6 +1850,10 @@ class LttkClient:
                 _log.warn("lttk", f"couldn't verify session ({e}), trying again in {delay}s...")
                 await asyncio.sleep(delay)
                 delay = min(60, delay * 2)
+        try:
+            await self._run(http.learn_servers, self._cookies)
+        except (http.TikTokError, OSError) as e:
+            _log.info("lttk", f"using the usual servers of this region ({e})")
         self._claim_old_messages()
         return True
 

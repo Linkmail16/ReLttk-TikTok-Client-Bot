@@ -16,6 +16,7 @@ def mod(name=""):
 def bot(tmp_path, monkeypatch):
     client = mod("client")
     monkeypatch.setattr(client, "_DB_PATH", str(tmp_path / "messages.db"))
+    monkeypatch.setattr(mod("core.http"), "learn_servers", lambda cookies: False)
     b = client.LttkClient()
     b._cookies = {"sessionid": "s", "multi_sids": "100%3As", "msToken": "tok"}
     b._own_user_id = "100"

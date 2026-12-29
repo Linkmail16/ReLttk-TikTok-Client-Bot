@@ -2,14 +2,16 @@ import hashlib
 import json
 import os
 import re
+import time
 import urllib.parse
 import urllib.request
 
 from .. import config
 from . import http, im
-from .http import TikTokError
+from .http import ApiError, EmptyResponse, TikTokError
 from .signer_client import UA
 
+_PRIVATE = 10222
 _UID_CACHE_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".uid_cache.json")
 
 
@@ -88,25 +90,79 @@ def avatar_of(user: dict) -> str:
     return urls[0] if urls else ""
 
 
-def get_profile(username: str, cookies: dict | None = None) -> dict:
-    username = username.lstrip("@")
-    data = http.signed_get("/api/user/detail/", {"uniqueId": username, "root_referer": ""},
-                           cookies or config.COOKIES, f"{http.WEB}/@{username}")
-    info = data.get("userInfo") or {}
-    if not info.get("user"):
-        raise TikTokError(f"profile not found: @{username}")
+def _profile_of(data: dict, username: str) -> dict:
+    code, info = data.get("statusCode") or data.get("status_code") or 0, data.get("userInfo") or {}
+    if code in (10202, 10221) or (not code and not info.get("user")):
+        raise ApiError(f"profile not found: @{username}", 10202)
+    if (code and code != _PRIVATE) or not info.get("user"):
+        raise ApiError(f"profile of @{username}: {data.get('statusMsg') or f'TikTok answered with code {code}'}", code)
     return info
 
 
-def search_users(keyword: str, cookies: dict | None = None, offset: int = 0) -> list[dict]:
+def get_profile(username: str, cookies: dict | None = None) -> dict:
+    username, cookies = username.lstrip("@"), cookies or config.COOKIES
+    page = f"{http.WEB}/@{urllib.parse.quote(username)}"
+    try:
+        return _profile_of(http.signed_get("/api/user/detail/", {"uniqueId": username, "root_referer": ""}, cookies, page), username)
+    except (ApiError, http.CaptchaError):
+        raise
+    except TikTokError as e:
+        failed = e
+    try:
+        detail = http.page_data(http.html_page(page, cookies)).get("webapp.user-detail")
+    except (TikTokError, OSError):
+        detail = None
+    if not detail:
+        raise failed
+    return _profile_of(detail, username)
+
+
+def _users_in(data: dict) -> list[dict]:
+    return [u["user_info"] for u in data.get("user_list") or [] if (u.get("user_info") or {}).get("unique_id")]
+
+
+def _search_users_another_way(keyword: str, cookies: dict) -> list[dict]:
+    from .social import get_suggestions
+    data = http.check(http.signed_get("/api/search/general/full/", _search_query(keyword, 0), cookies,
+                                      f"{http.WEB}/search?q={urllib.parse.quote(keyword)}"), "search")
+    found = [u for block in data.get("data") or [] if block.get("type") == 4 for u in _users_in(block)]
+    names = [keyword.strip().lstrip("@")] if re.fullmatch(r"@?[A-Za-z0-9_.]{2,24}", keyword.strip()) else []
+    try:
+        names += [s["text"] for s in get_suggestions(keyword, cookies) if s["account"]][:6]
+    except (TikTokError, OSError):
+        pass
+    known = {u["unique_id"].lower() for u in found}
+    for name in names:
+        if name.lower() in known:
+            continue
+        known.add(name.lower())
+        try:
+            info = get_profile(name, cookies)
+        except (TikTokError, OSError):
+            continue
+        user = info["user"]
+        found.append({"uid": user.get("id", ""), "unique_id": user.get("uniqueId", ""), "nickname": user.get("nickname", ""),
+                      "sec_uid": user.get("secUid", ""), "signature": user.get("signature", ""),
+                      "follower_count": (info.get("stats") or {}).get("followerCount", 0)})
+    return found
+
+
+def _search_query(keyword: str, offset: int) -> dict:
     home = http.WEB + "/"
-    data = http.signed_get("/api/search/user/full/", {
-        "count": 12, "cursor": offset, "offset": offset, "from_page": "search", "keyword": keyword,
-        "is_non_personalized_search": 0, "referer": home, "root_referer": home,
-    }, cookies or config.COOKIES, f"{http.WEB}/search/user?q={urllib.parse.quote(keyword)}")
-    if data.get("status_code"):
-        raise TikTokError(f"search: {data.get('status_msg') or data['status_code']}")
-    return [u["user_info"] for u in data.get("user_list") or [] if u.get("user_info", {}).get("unique_id")]
+    return {"count": 12, "cursor": offset, "offset": offset, "from_page": "search", "keyword": keyword,
+            "is_non_personalized_search": 0, "referer": home, "root_referer": home}
+
+
+def search_users(keyword: str, cookies: dict | None = None, offset: int = 0) -> list[dict]:
+    cookies = cookies or config.COOKIES
+    try:
+        data = http.signed_get("/api/search/user/full/", _search_query(keyword, offset), cookies,
+                               f"{http.WEB}/search/user?q={urllib.parse.quote(keyword)}")
+    except EmptyResponse:
+        if offset:
+            raise
+        return _search_users_another_way(keyword, cookies)
+    return _users_in(http.check(data, "search"))
 
 
 def get_following(cookies: dict | None = None, count: int = 30) -> list[dict]:
@@ -130,7 +186,7 @@ def block_user(user_id: str, cookies: dict | None = None) -> bool:
 
 def get_item_detail(item_id: str, cookies: dict | None = None) -> dict:
     return http.signed_get("/api/item/detail/", {
-        "itemId": item_id, "coverFormat": 2, "video_encoding": "dash",
+        "itemId": item_id, "coverFormat": 2, "video_encoding": "mp4",
     }, cookies or config.COOKIES)
 
 
@@ -139,8 +195,8 @@ def get_music_detail(music_id: str, cookies: dict | None = None) -> dict:
                            cookies or config.COOKIES, f"{http.WEB}/music/sound-{music_id}")
 
 
-def _pages(count: int, fetch) -> list[dict]:
-    out, cursor = [], 0
+def _pages(count: int, fetch, start: int = 0) -> list[dict]:
+    out, cursor = [], start
     while len(out) < count:
         items, next_cursor, more = fetch(cursor)
         out += items
@@ -152,33 +208,74 @@ def _pages(count: int, fetch) -> list[dict]:
 
 def _item_pages(path: str, extra: dict, cookies: dict | None, count: int) -> list[dict]:
     def fetch(cursor):
-        data = http.signed_get(path, {"count": 30, "cursor": cursor, "coverFormat": 2, "language": "en", **extra},
-                               cookies or config.COOKIES)
-        code = data.get("statusCode") or data.get("status_code")
-        if code:
-            raise TikTokError(f"{path}: {data.get('statusMsg') or data.get('status_msg') or code}")
+        data = http.check(http.signed_get(path, {"count": 30, "cursor": cursor, "coverFormat": 2, "language": "en", **extra},
+                                          cookies or config.COOKIES), path)
         return data.get("itemList") or [], int(data.get("cursor") or 0), data.get("hasMore")
     return _pages(count, fetch)
 
 
-def search_videos(keyword: str, cookies: dict | None = None, count: int = 12) -> list[dict]:
+def _search_pages(path: str, keyword: str, cookies: dict | None, count: int, items) -> list[dict]:
     search = {}
 
     def fetch(cursor):
-        data = http.signed_get("/api/search/item/full/", {
-            "keyword": keyword, "count": 12, "cursor": cursor, "offset": cursor, "from_page": "search",
-            "is_non_personalized_search": 0, **search,
-        }, cookies or config.COOKIES)
-        if data.get("status_code"):
-            raise TikTokError(f"search: {data.get('status_msg') or data['status_code']}")
-        search.setdefault("search_id", (data.get("extra") or {}).get("logid", ""))
-        return data.get("item_list") or [], int(data.get("cursor") or 0), data.get("has_more")
+        data = http.check(http.signed_get(path, {**_search_query(keyword, cursor), **search}, cookies or config.COOKIES), "search")
+        search.setdefault("search_id", (data.get("log_pb") or {}).get("impr_id") or data.get("rid")
+                          or (data.get("extra") or {}).get("logid", ""))
+        return items(data), int(data.get("cursor") or 0), data.get("has_more")
     return _pages(count, fetch)
+
+
+def search_videos(keyword: str, cookies: dict | None = None, count: int = 12) -> list[dict]:
+    return _search_pages("/api/search/item/full/", keyword, cookies, count, lambda d: d.get("item_list") or [])
+
+
+def _urls(address) -> list[str]:
+    return [u for u in (address or {}).get("url_list") or [] if isinstance(u, str)]
+
+
+def web_item(a: dict) -> dict:
+    author, stats, music, video = (a.get(k) or {} for k in ("author", "statistics", "music", "video"))
+    play = _urls(video.get("play_addr_h264")) or _urls(video.get("play_addr"))
+    item = {
+        "id": str(a.get("aweme_id") or ""), "desc": a.get("desc") or "", "createTime": a.get("create_time") or 0,
+        "author": {"id": str(author.get("uid") or ""), "uniqueId": author.get("unique_id") or "",
+                   "nickname": author.get("nickname") or "", "secUid": author.get("sec_uid") or "",
+                   "avatarThumb": next(iter(_urls(author.get("avatar_thumb"))), "")},
+        "stats": {f"{web}Count": stats.get(f"{app}_count") or 0 for web, app in (
+            ("play", "play"), ("digg", "digg"), ("comment", "comment"), ("share", "share"), ("collect", "collect"))},
+        "music": {"id": str(music.get("id_str") or music.get("id") or ""), "title": music.get("title") or "",
+                  "authorName": music.get("author") or "", "playUrl": next(iter(_urls(music.get("play_url"))), "")},
+        "video": {"duration": (video.get("duration") or 0) // 1000, "width": video.get("width") or 0,
+                  "height": video.get("height") or 0, "cover": next(iter(_urls(video.get("cover"))), ""),
+                  "playAddr": next((u for u in play if "/aweme/v1/play/" in u), play[0] if play else "")},
+    }
+    images = (a.get("image_post_info") or {}).get("images") or []
+    if images:
+        item["imagePost"] = {"images": [{"imageURL": {"urlList": _urls(i.get("display_image"))}} for i in images]}
+    return item
+
+
+def _app_reposts(user: dict, cookies: dict | None, count: int) -> list[dict]:
+    out, offset = [], 0
+    while len(out) < count:
+        data = http.app_get("/tiktok/v1/upvote/item/list/", {
+            "user_id": user["id"], "sec_user_id": user["secUid"], "offset": offset, "count": 20, "scene": 0,
+        }, cookies or config.COOKIES)
+        out += [web_item(a) for a in data.get("aweme_list") or [] if a.get("aweme_id") and not a.get("is_ads")]
+        offset += 20
+        if not data.get("has_more") or offset >= 2000:
+            break
+    return out[:count]
 
 
 def get_reposts(username: str, cookies: dict | None = None, count: int = 30) -> list[dict]:
     user = get_profile(username, cookies)["user"]
-    return _item_pages("/api/repost/item_list/", {"secUid": user["secUid"], "userId": user["id"]}, cookies, count)
+    try:
+        return _item_pages("/api/repost/item_list/", {"secUid": user["secUid"], "userId": user["id"]}, cookies, count)
+    except ApiError as e:
+        if e.code != _PRIVATE:
+            raise
+        return _app_reposts(user, cookies, count)
 
 
 def get_sound_videos(music_id: str, cookies: dict | None = None, count: int = 30) -> list[dict]:
@@ -208,33 +305,49 @@ def translate(text: str, to: str = "en", cookies: dict | None = None) -> str:
     return data["translated_content"]
 
 
+def _creator_videos(sec_uid: str, cookies: dict, count: int) -> list[dict]:
+    def fetch(cursor):
+        data = http.check(http.signed_get("/api/creator/item_list/", {
+            "count": 15, "cursor": cursor, "language": "en", "secUid": sec_uid, "type": 1}, cookies), "videos")
+        items = data.get("itemList") or []
+        times = [int(i.get("createTime") or 0) for i in items if i.get("createTime")]
+        return items, min(times, default=0) * 1000, data.get("hasMorePrevious")
+    return list({i["id"]: i for i in _pages(count, fetch, int(time.time() * 1000))}.values())
+
+
 def get_user_videos(username: str, cookies: dict | None = None, count: int = 30) -> list[dict]:
     cookies = cookies or config.COOKIES
     sec_uid = get_profile(username, cookies)["user"]["secUid"]
 
     def fetch(cursor):
-        data = http.signed_get("/api/post/item_list/", {
+        data = http.check(http.signed_get("/api/post/item_list/", {
             "secUid": sec_uid, "count": 30, "cursor": cursor, "coverFormat": 2,
-        }, cookies, f"{http.WEB}/@{username.lstrip('@')}")
-        if data.get("statusCode"):
-            raise TikTokError(f"videos of {username}: {data.get('statusMsg') or data['statusCode']}")
+        }, cookies, f"{http.WEB}/@{username.lstrip('@')}"), f"videos of {username}")
         return data.get("itemList") or [], int(data.get("cursor") or 0), data.get("hasMore")
-    return _pages(count, fetch)
+    try:
+        return _pages(count, fetch)
+    except EmptyResponse:
+        return _creator_videos(sec_uid, cookies, count)
+
+
+def parse_comment(c: dict) -> dict:
+    user = c.get("user") or {}
+    return {
+        "id": str(c.get("cid", "")), "text": c.get("text", ""), "likes": c.get("digg_count", 0),
+        "replies": c.get("reply_comment_total", 0), "time": c.get("create_time", 0),
+        "uid": str(user.get("uid", "")), "username": user.get("unique_id", ""), "nickname": user.get("nickname", ""),
+    }
+
+
+def _comment_pages(path: str, extra: dict, cookies: dict | None, count: int, referer: str) -> list[dict]:
+    def fetch(cursor):
+        data = http.check(http.signed_get(path, {"count": 20, "cursor": cursor, **extra}, cookies or config.COOKIES, referer), "comments")
+        return data.get("comments") or [], int(data.get("cursor") or 0), data.get("has_more")
+    return [parse_comment(c) for c in _pages(count, fetch)]
 
 
 def get_comments(item_id: str, cookies: dict | None = None, count: int = 20) -> list[dict]:
-    def fetch(cursor):
-        data = http.signed_get("/api/comment/list/", {"aweme_id": item_id, "count": 20, "cursor": cursor},
-                               cookies or config.COOKIES)
-        if data.get("status_code"):
-            raise TikTokError(f"comments of {item_id}: {data.get('status_msg') or data['status_code']}")
-        return data.get("comments") or [], int(data.get("cursor") or 0), data.get("has_more")
-    return [{
-        "id": str(c.get("cid", "")), "text": c.get("text", ""), "likes": c.get("digg_count", 0),
-        "replies": c.get("reply_comment_total", 0), "time": c.get("create_time", 0),
-        "uid": str((c.get("user") or {}).get("uid", "")), "username": (c.get("user") or {}).get("unique_id", ""),
-        "nickname": (c.get("user") or {}).get("nickname", ""),
-    } for c in _pages(count, fetch)]
+    return _comment_pages("/api/comment/list/", {"aweme_id": item_id}, cookies, count, f"{http.WEB}/video/{item_id}")
 
 
 _ITEM_PATH = re.compile(r"/(?:video|photo)/(\d+)")
